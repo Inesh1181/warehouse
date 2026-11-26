@@ -30,7 +30,8 @@ test.describe("Warehouse Simulation", () => {
     expect(consoleErrors).toHaveLength(0);
   });
 
-  test("play/pause button toggles simulation", async ({ page }) => {
+  test("play/pause button toggles simulation", async ({ page, request }) => {
+    await request.post("http://127.0.0.1:8000/api/simulation/reset");
     await page.goto("/warehouse-simulation");
     await page.waitForLoadState("networkidle");
 
@@ -41,6 +42,7 @@ test.describe("Warehouse Simulation", () => {
 
     // Button should change to Pause
     await expect(page.locator("button:has-text('Pause')")).toBeVisible();
+    await request.post("http://127.0.0.1:8000/api/simulation/pause");
   });
 
   test("robot count stays within 5-robot limit", async ({ page }) => {

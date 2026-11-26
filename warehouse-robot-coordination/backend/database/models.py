@@ -1,151 +1,146 @@
-"""Database models for the Warehouse Robot Fleet Coordination System.
-
-Provides persistent experiment tracking using JSON file-based storage.
-Designed to be simple and file-based, avoiding external database dependencies
-while supporting persistence of experiment records across sessions.
-"""
+"""Database module for storing simulation experiments using SQLite."""
 
 import json
 import os
-import uuid
+import sqlite3
 from datetime import datetime
-from typing import Dict, List, Optional, Any
-
-# Database file path (sibling to this module, in ../database/db.json)
-_db_file = os.path.join(os.path.dirname(__file__), "db.json")
+from typing import Any, Dict, List, Optional
 
 
-def _get_db_path() -> str:
-    """Return the absolute path to the database JSON file."""
-    return _db_file
-
-
-def _load_db() -> Dict[str, Any]:
-    """Load the entire database from JSON file, initializing if missing."""
-    if os.path.exists(_db_file):
-        try:
-            with open(_db_file, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except (json.JSONDecodeError, IOError):
-            pass
-    # Initialize empty database structure
-    db: Dict[str, Any] = {"experiments": []}
-    _save_db(db)
-    return db
-
-
-def _save_db(db: Dict[str, Any]) -> None:
-    """Persist the entire database to JSON file."""
-    os.makedirs(os.path.dirname(_db_file), exist_ok=True)
-    with open(_db_file, "w", encoding="utf-8") as f:
-        json.dump(db, f, indent=2)
-
-
-def get_database() -> Dict[str, Any]:
-    """Get the database instance (factory function for dependency injection).
-
-    Returns:
-        Dict containing the database state, with an 'experiments' key
-        holding a list of experiment record dictionaries.
-    """
-    return _load_db()
+_DEFAULT_DB_PATH = os.path.join(os.path.dirname(__file__), "experiments.db")
 
 
 class ExperimentDatabase:
-    """Manages experiment records stored in the database.
+    """Handles SQLite storage for simulation experiment results."""
 
-    Each experiment record contains:
-    - id: Unique identifier
-    - name: User-friendly experiment name
-    - description: Optional description
-    - created_at: ISO timestamp
-    - metrics: Simulation metrics at the time of experiment completion
-    - status: Current status (running, completed, failed)
-    - task_count: Number of tasks involved
-    - robot_count: Number of robots involved
-    """
+    def __init__(self, db_path: str = _DEFAULT_DB_PATH):
+        self.db_path = db_path
+        self._init_db()
 
-    def __init__(self, db: Optional[Dict[str, Any]] = None):
-        self.db = get_database() if db is None else db
-        self._experiments: List[Dict[str, Any]] = self.db.get("experiments", [])
+    def _get_connection(self) -> sqlite3.Connection:
+        os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
 
-    # ---- CRUD ----
+    def _init_db(self):
+        with self._get_connection() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS experiments (
+                    experiment_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    date_time TEXT NOT NULL,
+                    strategy TEXT NOT NULL,
+                    robot_count INTEGER NOT NULL,
+                    task_count INTEGER NOT NULL,
+                    simulation_duration REAL NOT NULL,
+                    scenario_seed INTEGER NOT NULL,
+                    network_conditions TEXT,
+                    performance_metrics TEXT NOT NULL,
+                    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+            conn.commit()
 
-    def create(self, name: str, description: str = "", metrics: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        """Create a new experiment record.
+    def save_experiment(
+        self,
+        strategy: str,
+        robot_count: int,
+        task_count: int,
+        simulation_duration: float,
+        scenario_seed: int,
+        network_conditions: Optional[Dict[str, Any]] = None,
+        performance_metrics: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        date_time = datetime.now().isoformat()
+        with self._get_connection() as conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO experiments
+                    (date_time, strategy, robot_count, task_count, simulation_duration,
+                     scenario_seed, network_conditions, performance_metrics)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    date_time,
+                    strategy,
+                    int(robot_count),
+                    int(task_count),
+                    float(simulation_duration),
+                    int(scenario_seed),
+                    json.dumps(network_conditions or {}),
+                    json.dumps(performance_metrics or {}),
+                ),
+            )
+            experiment_id = cursor.lastrowid
+            conn.commit()
+        return self.get_experiment(experiment_id)  # type: ignore[arg-type]
 
-        Args:
-            name: Experiment name
-            description: Optional description
-            metrics: Optional metrics dict from experiment completion
-
-        Returns:
-            The created experiment record with assigned ID.
-        """
-        exp_id = str(uuid.uuid4())
-        record = {
-            "id": exp_id,
-            "name": name,
-            "description": description,
-            "created_at": datetime.utcnow().isoformat() + "Z",
-            "metrics": metrics or {},
-            "status": "running",
-            "task_count": 0,
-            "robot_count": 0,
+    def _row_to_dict(self, row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "experiment_id": row["experiment_id"],
+            "id": row["experiment_id"],
+            "date_time": row["date_time"],
+            "strategy": row["strategy"],
+            "robot_count": row["robot_count"],
+            "task_count": row["task_count"],
+            "simulation_duration": row["simulation_duration"],
+            "scenario_seed": row["scenario_seed"],
+            "network_conditions": (
+                json.loads(row["network_conditions"]) if row["network_conditions"] else {}
+            ),
+            "performance_metrics": (
+                json.loads(row["performance_metrics"]) if row["performance_metrics"] else {}
+            ),
+            "created_at": row["created_at"],
         }
-        self._experiments.append(record)
-        self._save()
-        return record
 
-    def get_all(self) -> List[Dict[str, Any]]:
-        """Return all experiment records, most recent first."""
-        return sorted(self._experiments, key=lambda e: e.get("created_at", ""), reverse=True)
+    def get_experiment(self, experiment_id: int) -> Optional[Dict[str, Any]]:
+        with self._get_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM experiments WHERE experiment_id = ?",
+                (experiment_id,),
+            ).fetchone()
+        return self._row_to_dict(row) if row else None
 
-    def get(self, exp_id: str) -> Optional[Dict[str, Any]]:
-        """Get a single experiment by ID."""
-        for rec in self._experiments:
-            if rec.get("id") == exp_id:
-                return rec
-        return None
+    def list_experiments(
+        self,
+        strategy: Optional[str] = None,
+        robot_count: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        with self._get_connection() as conn:
+            query = "SELECT * FROM experiments WHERE 1=1"
+            params: List[Any] = []
+            if strategy:
+                query += " AND strategy = ?"
+                params.append(strategy)
+            if robot_count is not None:
+                query += " AND robot_count = ?"
+                params.append(robot_count)
+            query += " ORDER BY experiment_id DESC"
+            rows = conn.execute(query, params).fetchall()
+        return [self._row_to_dict(row) for row in rows]
 
-    def delete(self, exp_id: str) -> bool:
-        """Delete an experiment by ID. Returns True if deleted."""
-        for i, rec in enumerate(self._experiments):
-            if rec.get("id") == exp_id:
-                self._experiments.pop(i)
-                self._save()
-                return True
-        return False
-
-    def update_status(self, exp_id: str, status: str) -> Optional[Dict[str, Any]]:
-        """Update experiment status. Returns updated record or None."""
-        for rec in self._experiments:
-            if rec.get("id") == exp_id:
-                rec["status"] = status
-                self._save()
-                return rec
-        return None
-
-    def update_metrics(self, exp_id: str, metrics: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """Update experiment metrics. Returns updated record or None."""
-        for rec in self._experiments:
-            if rec.get("id") == exp_id:
-                rec["metrics"] = metrics
-                rec["status"] = "completed"
-                self._save()
-                return rec
-        return None
-
-    # ---- Persistence ----
-
-    def _save(self) -> None:
-        """Persist the current experiment list to disk."""
-        db = _load_db()
-        db["experiments"] = self._experiments
-        _save_db(db)
+    def delete_experiment(self, experiment_id: int) -> bool:
+        with self._get_connection() as conn:
+            cursor = conn.execute(
+                "DELETE FROM experiments WHERE experiment_id = ?",
+                (experiment_id,),
+            )
+            conn.commit()
+            return cursor.rowcount > 0
 
 
-# Factory function for dependency injection
+_db_instance: Optional[ExperimentDatabase] = None
+
+
+def get_database() -> ExperimentDatabase:
+    global _db_instance
+    if _db_instance is None:
+        _db_instance = ExperimentDatabase()
+    return _db_instance
+
+
 def get_experiment_database() -> ExperimentDatabase:
-    """Get an ExperimentDatabase instance connected to the persistent store."""
-    return ExperimentDatabase()
+    return get_database()

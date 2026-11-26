@@ -3,7 +3,6 @@ import {
   Card,
   Table,
   Select,
-  Input,
   Button,
   Modal,
   message,
@@ -18,32 +17,15 @@ import {
   ExperimentOutlined,
 } from "@ant-design/icons"
 import { useStore } from "../hooks/useStore"
-
 import axios from "axios"
 
 const ExperimentHistory = () => {
-  const {
-    simulation,
-    metrics,
-    setMetrics,
-    onEvent,
-  } = useStore()
+  const { setMetrics } = useStore()
 
   const [experiments, setExperiments] = useState([])
+  const [strategyFilter, setStrategyFilter] = useState("all")
   const [runVisible, setRunVisible] = useState(false)
-
-  const deleteExperiment = async (expId) => {
-    try {
-      await axios.delete(`/api/experiments/${expId}`)
-      setExperiments(prev => prev.filter(e => e.experiment_id !== expId))
-      message.info("Experiment deleted")
-    } catch (error) {
-      message.error("Failed to delete experiment")
-    }
-  }
   const [deleteId, setDeleteId] = useState(null)
-
-  const [editingExperiment, setEditingExperiment] = useState(null)
   const [running, setRunning] = useState(false)
 
   const [form, setForm] = useState({
@@ -58,9 +40,10 @@ const ExperimentHistory = () => {
     },
   })
 
-  const loadExperiments = async () => {
+  const loadExperiments = async (strategy = strategyFilter) => {
     try {
-      const response = await axios.get("/api/experiments/list")
+      const params = strategy && strategy !== "all" ? { strategy } : {}
+      const response = await axios.get("/api/experiments/list", { params })
       setExperiments(response.data.experiments || [])
     } catch (error) {
       message.error("Unable to load experiment history")
@@ -78,29 +61,20 @@ const ExperimentHistory = () => {
       try {
         const response = await axios.get("/api/analytics/metrics")
         const data = response.data
-
         if (!mounted) return
-
         setMetrics((previous) => ({
           ...previous,
-          ...(data.completed_tasks !== undefined && {
-            completedTasks: data.completed_tasks,
-          }),
-          ...(data.pending_tasks !== undefined && {
-            pendingTasks: data.pending_tasks,
-          }),
-          ...(data.total_robots !== undefined && {
-            totalRobots: data.total_robots,
-          }),
+          ...(data.completed_tasks !== undefined && { completedTasks: data.completed_tasks }),
+          ...(data.pending_tasks !== undefined && { pendingTasks: data.pending_tasks }),
+          ...(data.total_robots !== undefined && { totalRobots: data.total_robots }),
         }))
       } catch (error) {
-        // Continue using locally available metrics.
+        // Ignore offline errors
       }
     }
 
     pollMetrics()
     const interval = setInterval(pollMetrics, 3000)
-
     return () => {
       mounted = false
       clearInterval(interval)
@@ -110,14 +84,9 @@ const ExperimentHistory = () => {
   const handleDelete = async (experimentId) => {
     try {
       await axios.delete(`/api/experiments/${experimentId}`)
-
       setExperiments((previous) =>
-        previous.filter(
-          (experiment) =>
-            experiment.experiment_id !== experimentId
-        )
+        previous.filter((experiment) => experiment.experiment_id !== experimentId)
       )
-
       message.success("Experiment deleted successfully")
     } catch (error) {
       message.error("Failed to delete experiment")
@@ -126,138 +95,48 @@ const ExperimentHistory = () => {
     }
   }
 
-  const runExperiment = () => {
-    if (!simulation) {
-      message.warning("Simulation is not connected")
-      return
-    }
-
+  const runExperiment = async () => {
     if (running) return
-
-    const {
-      strategy,
-      robotCount,
-      taskCount,
-      simulationDuration,
-      scenarioSeed,
-      networkConditions,
-    } = form
-
-    if (
-      typeof simulation.generate_random_tasks !== "function" ||
-      typeof simulation.get_metrics !== "function"
-    ) {
-      message.error("Simulation does not support experiment execution")
-      return
-    }
-
-    if (robotCount !== 5) {
-      message.error("This system is configured for exactly five robots")
-      return
-    }
-
     setRunning(true)
 
     try {
-      simulation.simulation_tick = 0
-      simulation.latency = networkConditions.latency
-      simulation.packet_loss = networkConditions.packetLoss
+      const response = await axios.post("/api/experiments/run", {
+        strategy: form.strategy,
+        robot_count: form.robotCount,
+        task_count: form.taskCount,
+        simulation_duration: form.simulationDuration,
+        scenario_seed: form.scenarioSeed,
+        network_conditions: form.networkConditions,
+      })
 
-      simulation.generate_random_tasks(taskCount)
-
-      const runSimulation = async () => {
-        if (simulation.simulation_tick >= simulationDuration) {
-          try {
-            const resultMetrics = simulation.get_metrics()
-
-            const response = await axios.post("/api/experiments/run", {
-              strategy,
-              robot_count: robotCount,
-              task_count: taskCount,
-              simulation_duration: simulationDuration / 10,
-              scenario_seed: scenarioSeed,
-              network_conditions: networkConditions,
-              performance_metrics: resultMetrics,
-            })
-
-            const experiment = response.data
-
-            setExperiments((previous) => [
-              experiment,
-              ...previous,
-            ].slice(0, 10))
-
-            message.success(
-              `Experiment #${experiment.experiment_id} saved`
-            )
-          } catch (error) {
-            message.error("Unable to save experiment")
-          } finally {
-            setRunning(false)
-            setRunVisible(false)
-          }
-
-          return
-        }
-
-        try {
-          simulation.simulation_tick++
-
-          simulation.update_batteries?.(0.1)
-          simulation.process_messages?.()
-
-          const deadlockCycle = simulation.detect_deadlock?.()
-
-          if (deadlockCycle) {
-            simulation.recover_from_deadlock?.(deadlockCycle)
-
-            if (onEvent) {
-              onEvent({
-                type: "deadlock",
-                message: "Deadlock detected during experiment",
-                metrics: {
-                  deadlocksDetected:
-                    (metrics.deadlocksDetected || 0) + 1,
-                },
-              })
-            }
-          }
-
-          setMetrics(simulation.get_metrics())
-          requestAnimationFrame(runSimulation)
-        } catch (error) {
-          setRunning(false)
-          message.error("Experiment simulation failed")
-        }
-      }
-
-      requestAnimationFrame(runSimulation)
+      const experiment = response.data
+      setExperiments((previous) => [experiment, ...previous])
+      message.success(`Experiment #${experiment.experiment_id} completed & saved`)
+      setRunVisible(false)
     } catch (error) {
+      message.error(error.response?.data?.detail || "Unable to run experiment")
+    } finally {
       setRunning(false)
-      message.error(error.message || "Unable to start experiment")
     }
   }
 
   const editExperiment = (experiment) => {
-    setEditingExperiment(experiment)
-
     setForm((previous) => ({
       ...previous,
       strategy: experiment.strategy || "decentralized",
       robotCount: experiment.robot_count || 5,
       taskCount: experiment.task_count || 10,
+      scenarioSeed: experiment.scenario_seed || 42,
     }))
-
-    message.info(
-      "Experiment settings loaded. You can use them for a new run."
-    )
+    setRunVisible(true)
+    message.info("Experiment settings loaded for a new run.")
   }
 
-  // Strategy tag colors using CSS variables
   const strategyTagColors = {
-    centralized: "var(--primary)",
-    decentralized: "var(--success)",
-    naive: "var(--muted)",
+    centralized: "blue",
+    decentralized: "green",
+    stop_and_wait: "orange",
+    naive: "orange",
   }
 
   const columns = [
@@ -272,12 +151,8 @@ const ExperimentHistory = () => {
       key: "date_time",
       render: (value) => {
         if (!value) return "--"
-
         const date = new Date(value)
-
-        return Number.isNaN(date.getTime())
-          ? value
-          : date.toLocaleString()
+        return Number.isNaN(date.getTime()) ? value : date.toLocaleString()
       },
     },
     {
@@ -285,7 +160,7 @@ const ExperimentHistory = () => {
       dataIndex: "strategy",
       key: "strategy",
       render: (value) => (
-        <Tag color={strategyTagColors[value] || "var(--muted)"}>
+        <Tag color={strategyTagColors[value] || "default"}>
           {value || "Unknown"}
         </Tag>
       ),
@@ -306,11 +181,7 @@ const ExperimentHistory = () => {
       key: "completed",
       render: (value) => {
         try {
-          const result =
-            typeof value === "string"
-              ? JSON.parse(value)
-              : value || {}
-
+          const result = typeof value === "string" ? JSON.parse(value) : value || {}
           return result.completedTasks ?? result.tasks_completed ?? 0
         } catch (error) {
           return 0
@@ -349,25 +220,33 @@ const ExperimentHistory = () => {
         <div className="mb-4">
           <Space wrap>
             <Select
-              style={{ width: 160 }}
-              onChange={(value) =>
-                setForm((previous) => ({
-                  ...previous,
-                  strategy: value,
-                }))
-              }
+              style={{ width: 170 }}
+              value={strategyFilter}
+              onChange={(value) => {
+                setStrategyFilter(value)
+                loadExperiments(value)
+              }}
               options={[
-                { value: "centralized", label: "Centralized" },
-                { value: "naive", label: "Naive" },
+                { value: "all", label: "All Strategies" },
                 { value: "decentralized", label: "Decentralised" },
+                { value: "stop_and_wait", label: "Stop-and-Wait" },
+                { value: "centralized", label: "Centralized" },
               ]}
             />
 
-            <Tag color="var(--primary)">Fleet: 5 Robots</Tag>
+            <Tag color="blue">Fleet: 3–20 Robots</Tag>
+
+            <Button
+              type="primary"
+              icon={<ExperimentOutlined />}
+              onClick={() => setRunVisible(true)}
+            >
+              Run New Experiment
+            </Button>
 
             <Button
               icon={<SyncOutlined />}
-              onClick={loadExperiments}
+              onClick={() => loadExperiments()}
             >
               Refresh History
             </Button>
@@ -380,7 +259,7 @@ const ExperimentHistory = () => {
           columns={columns}
           pagination={{ pageSize: 8 }}
           scroll={{ x: "100%" }}
-          locale={{ emptyText: "No experiments yet. Run your first experiment." }}
+          locale={{ emptyText: "No experiments yet. Click 'Run New Experiment' to run your first benchmark." }}
         />
       </div>
 
@@ -402,15 +281,12 @@ const ExperimentHistory = () => {
               value={form.strategy}
               style={{ width: "100%" }}
               onChange={(value) =>
-                setForm((previous) => ({
-                  ...previous,
-                  strategy: value,
-                }))
+                setForm((previous) => ({ ...previous, strategy: value }))
               }
               options={[
-                { value: "centralized", label: "Centralized" },
-                { value: "naive", label: "Naive" },
                 { value: "decentralized", label: "Decentralised" },
+                { value: "stop_and_wait", label: "Stop-and-Wait (Naive)" },
+                { value: "centralized", label: "Centralized" },
               ]}
             />
           </div>
@@ -418,11 +294,13 @@ const ExperimentHistory = () => {
           <div>
             <div className="mb-2 font-medium">Robot Count</div>
             <InputNumber
-              value={5}
-              disabled
-              min={5}
-              max={5}
+              value={form.robotCount}
+              min={3}
+              max={20}
               style={{ width: "100%" }}
+              onChange={(value) =>
+                setForm((previous) => ({ ...previous, robotCount: value || 5 }))
+              }
             />
           </div>
 
@@ -434,28 +312,20 @@ const ExperimentHistory = () => {
               value={form.taskCount}
               style={{ width: "100%" }}
               onChange={(value) =>
-                setForm((previous) => ({
-                  ...previous,
-                  taskCount: value || 1,
-                }))
+                setForm((previous) => ({ ...previous, taskCount: value || 1 }))
               }
             />
           </div>
 
           <div>
-            <div className="mb-2 font-medium">
-              Simulation Duration (ticks)
-            </div>
+            <div className="mb-2 font-medium">Max Simulation Ticks</div>
             <InputNumber
-              min={10}
-              max={5000}
+              min={20}
+              max={1000}
               value={form.simulationDuration}
               style={{ width: "100%" }}
               onChange={(value) =>
-                setForm((previous) => ({
-                  ...previous,
-                  simulationDuration: value || 10,
-                }))
+                setForm((previous) => ({ ...previous, simulationDuration: value || 300 }))
               }
             />
           </div>
@@ -466,18 +336,13 @@ const ExperimentHistory = () => {
               value={form.scenarioSeed}
               style={{ width: "100%" }}
               onChange={(value) =>
-                setForm((previous) => ({
-                  ...previous,
-                  scenarioSeed: value || 0,
-                }))
+                setForm((previous) => ({ ...previous, scenarioSeed: value || 0 }))
               }
             />
           </div>
 
           <div>
-            <div className="mb-2 font-medium">
-              Network Latency (ms)
-            </div>
+            <div className="mb-2 font-medium">Network Latency (ms)</div>
             <InputNumber
               min={0}
               value={form.networkConditions.latency}
@@ -485,34 +350,26 @@ const ExperimentHistory = () => {
               onChange={(value) =>
                 setForm((previous) => ({
                   ...previous,
-                  networkConditions: {
-                    ...previous.networkConditions,
-                    latency: value || 0,
-                  },
+                  networkConditions: { ...previous.networkConditions, latency: value || 0 },
                 }))
               }
             />
+          </div>
 
-            <div>
-              <div className="mb-2 font-medium">
-                Packet Loss (%)
-              </div>
-              <InputNumber
-                min={0}
-                max={100}
-                value={form.networkConditions.packetLoss}
-                style={{ width: "100%" }}
-                onChange={(value) =>
-                  setForm((previous) => ({
-                    ...previous,
-                    networkConditions: {
-                      ...previous.networkConditions,
-                      packetLoss: value || 0,
-                    },
-                  }))
-                }
-              />
-            </div>
+          <div>
+            <div className="mb-2 font-medium">Packet Loss (%)</div>
+            <InputNumber
+              min={0}
+              max={100}
+              value={form.networkConditions.packetLoss}
+              style={{ width: "100%" }}
+              onChange={(value) =>
+                setForm((previous) => ({
+                  ...previous,
+                  networkConditions: { ...previous.networkConditions, packetLoss: value || 0 },
+                }))
+              }
+            />
           </div>
         </div>
       </Modal>

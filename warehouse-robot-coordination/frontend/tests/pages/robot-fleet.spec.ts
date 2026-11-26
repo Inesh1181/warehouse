@@ -52,8 +52,8 @@ test.describe("Robot Fleet", () => {
     await page.goto("/robot-fleet");
     await page.waitForLoadState("networkidle");
 
-    await expect(page.locator("main >> text=Moving")).toBeVisible();
-    await expect(page.locator("main >> text=Idle")).toBeVisible();
+    await expect(page.locator("main >> text=Moving").first()).toBeVisible();
+    await expect(page.locator("main >> text=Idle").first()).toBeVisible();
 
     // Status select dropdown options render in a portal outside main
     const statusSelect = page.locator(".ant-select").first();

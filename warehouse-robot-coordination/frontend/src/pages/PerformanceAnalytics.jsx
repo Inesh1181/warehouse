@@ -7,7 +7,6 @@ import {
   message,
   Row,
   Col,
-  Spin,
 } from "antd"
 import {
   LineChart,
@@ -33,10 +32,7 @@ import { useStore } from "../hooks/useStore"
 import axios from "axios"
 
 const PerformanceAnalytics = () => {
-  const {
-    metrics,
-    onEvent,
-  } = useStore()
+  const { metrics, setMetrics } = useStore()
 
   const [chartType, setChartType] = useState("line")
   const [exporting, setExporting] = useState(false)
@@ -44,146 +40,79 @@ const PerformanceAnalytics = () => {
   const [deadlockRate, setDeadlockRate] = useState(0)
   const [waitingTime, setWaitingTime] = useState(0)
   const [utilization, setUtilization] = useState(0)
-
-  const [chartData, setChartData] = useState([
-    { tick: "1", throughput: 10, deadlocks: 1, conflicts: 2 },
-    { tick: "2", throughput: 20, deadlocks: 0, conflicts: 1 },
-    { tick: "3", throughput: 15, deadlocks: 0, conflicts: 3 },
-    { tick: "4", throughput: 25, deadlocks: 2, conflicts: 1 },
-    { tick: "5", throughput: 30, deadlocks: 0, conflicts: 2 },
-    { tick: "6", throughput: 28, deadlocks: 1, conflicts: 1 },
-    { tick: "7", throughput: 22, deadlocks: 0, conflicts: 2 },
-    { tick: "8", throughput: 35, deadlocks: 0, conflicts: 1 },
-    { tick: "9", throughput: 32, deadlocks: 3, conflicts: 2 },
-    { tick: "10", throughput: 40, deadlocks: 0, conflicts: 1 },
+  const [chartData, setChartData] = useState([])
+  const [batteryData, setBatteryData] = useState([
+    { name: "0-20%", value: 0 },
+    { name: "20-40%", value: 0 },
+    { name: "40-60%", value: 0 },
+    { name: "60-80%", value: 0 },
+    { name: "80-100%", value: 5 },
   ])
+  const [recentExperiments, setRecentExperiments] = useState([])
 
-  // Counter animation state
-  const [lastThroughput, setLastThroughput] = useState(0)
-  const [lastDeadlockRate, setLastDeadlockRate] = useState(0)
-  const [lastWaitingTime, setLastWaitingTime] = useState(0)
-  const [lastUtilization, setLastUtilization] = useState(0)
+  const fetchAnalytics = async () => {
+    try {
+      const [metricsResp, expResp] = await Promise.all([
+        axios.get("/api/analytics/metrics"),
+        axios.get("/api/experiments/list"),
+      ])
+      const data = metricsResp.data
 
-  const batteryData = [
-    { name: "0-20%", value: 30 },
-    { name: "20-40%", value: 25 },
-    { name: "40-60%", value: 20 },
-    { name: "60-80%", value: 15 },
-    { name: "80-100%", value: 10 },
-  ]
+      const completed = data.completed_tasks || 0
+      const deadlocks = data.metrics?.deadlocks_detected || 0
+
+      setThroughput(data.throughput_per_min ?? 0)
+      setDeadlockRate(
+        completed > 0 ? Math.round((deadlocks / completed) * 1000) / 10 : 0
+      )
+      setWaitingTime(data.avg_waiting_time ?? 0)
+      setUtilization(data.utilization_pct ?? 0)
+
+      if (Array.isArray(data.history) && data.history.length > 0) {
+        setChartData(data.history.slice(-20))
+      }
+
+      if (Array.isArray(data.battery_distribution)) {
+        setBatteryData(data.battery_distribution)
+      }
+
+      setMetrics((prev) => ({
+        ...prev,
+        totalTasks: data.total_tasks ?? prev.totalTasks,
+        completedTasks: completed,
+      }))
+
+      setRecentExperiments((expResp.data?.experiments || []).slice(0, 5))
+    } catch (error) {
+      // Keep most recent analytics
+    }
+  }
 
   useEffect(() => {
-    if (!onEvent) return undefined
-
-    const unsubscribe = onEvent((event) => {
-      if (
-        event.type === "task_completed" ||
-        event.type === "deadlock"
-      ) {
-        // Backend metrics are refreshed separately.
-      }
-    })
-
-    return () => {
-      if (typeof unsubscribe === "function") {
-        unsubscribe()
-      }
-    }
-  }, [onEvent])
-
-  useEffect(() => {
-    let mounted = true
-
-    const pollMetrics = async () => {
-      try {
-        const response = await axios.get("/api/analytics/metrics")
-        const data = response.data
-
-        if (!mounted) return
-
-        const completed = data.completed_tasks || 0
-        const deadlocks = data.metrics?.deadlocks_detected || 0
-        const active = data.active_robots || 0
-        const total = data.total_robots || 5
-
-        const newThroughput = Math.round(
-          (completed / Math.max(1, ticks)) * 600
-        ) / 10
-
-        const newDeadlockRate = completed > 0
-          ? Math.round((deadlocks / completed) * 1000) / 10
-          : 0
-
-        const newWaitingTime = 0
-
-        const newUtilization = total > 0
-          ? Math.round((active / total) * 1000) / 10
-          : 0
-
-        setThroughput(newThroughput)
-        setLastThroughput(prev => Math.max(prev, newThroughput))
-
-        setDeadlockRate(newDeadlockRate)
-        setLastDeadlockRate(prev => Math.max(prev, newDeadlockRate))
-
-        setWaitingTime(newWaitingTime)
-        setLastWaitingTime(prev => Math.max(prev, newWaitingTime))
-
-        setUtilization(newUtilization)
-        setLastUtilization(prev => Math.max(prev, newUtilization))
-
-        // Build chart data from current metrics snapshot
-        setChartData((prev) => [
-          ...prev.slice(-9),
-          {
-            tick: String(prev.length + 1),
-            throughput: Math.round(
-              (completed / Math.max(1, 1)) * 600
-            ) / 10,
-            deadlocks,
-            conflicts: data.metrics?.collisions_avoided || 0,
-          },
-        ])
-      } catch (error) {
-        // Retain the most recent metrics when the API is unavailable.
-      }
-    }
-
-    pollMetrics()
-    const interval = setInterval(pollMetrics, 3000)
-
-    return () => {
-      mounted = false
-      clearInterval(interval)
-    }
+    fetchAnalytics()
+    const interval = setInterval(fetchAnalytics, 2500)
+    return () => clearInterval(interval)
   }, [])
 
   const handleExport = async () => {
     setExporting(true)
 
     try {
-      const response = await axios.get(
-        "/api/analytics/export-csv",
-        {
-          responseType: "text",
-        }
-      )
+      const response = await axios.get("/api/analytics/export-csv", {
+        responseType: "text",
+      })
 
-      const blob = new Blob(
-        [response.data],
-        { type: "text/csv;charset=utf-8;" }
-      )
+      const blob = new Blob([response.data], {
+        type: "text/csv;charset=utf-8;",
+      })
 
       const url = window.URL.createObjectURL(blob)
       const link = document.createElement("a")
-
       link.href = url
       link.download = `warehouse_metrics_${Date.now()}.csv`
-
       document.body.appendChild(link)
       link.click()
       document.body.removeChild(link)
-
       window.URL.revokeObjectURL(url)
 
       message.success("Data exported successfully")
@@ -207,58 +136,10 @@ const PerformanceAnalytics = () => {
           <YAxis />
           <Tooltip />
           <Legend />
-          <Bar
-            dataKey="throughput"
-            name="Throughput"
-            fill={lineColor}
-          />
-          <Bar
-            dataKey="deadlocks"
-            name="Deadlocks"
-            fill={dangerColor}
-          />
-          <Bar
-            dataKey="conflicts"
-            name="Conflicts"
-            fill={warningColor}
-          />
+          <Bar dataKey="throughput" name="Throughput" fill={lineColor} />
+          <Bar dataKey="deadlocks" name="Deadlocks" fill={dangerColor} />
+          <Bar dataKey="conflicts" name="Conflicts" fill={warningColor} />
         </BarChart>
-      )
-    }
-
-    if (chartType === "area") {
-      return (
-        <LineChart data={chartData}>
-          <CartesianGrid strokeDasharray="3 3" />
-          <XAxis dataKey="tick" />
-          <YAxis />
-          <Tooltip />
-          <Legend />
-          <Line
-            type="monotone"
-            dataKey="throughput"
-            name="Throughput"
-            stroke={lineColor}
-            strokeWidth={2}
-            fill={lineColor}
-          />
-          <Line
-            type="monotone"
-            dataKey="deadlocks"
-            name="Deadlocks"
-            stroke={dangerColor}
-            strokeWidth={1}
-            fill={dangerColor}
-          />
-          <Line
-            type="monotone"
-            dataKey="conflicts"
-            name="Conflicts"
-            stroke={warningColor}
-            strokeWidth={1}
-            fill={warningColor}
-          />
-        </LineChart>
       )
     }
 
@@ -282,18 +163,21 @@ const PerformanceAnalytics = () => {
           dataKey="deadlocks"
           name="Deadlocks"
           stroke={dangerColor}
-          strokeWidth={1}
+          strokeWidth={1.5}
         />
         <Line
           type="monotone"
           dataKey="conflicts"
           name="Conflicts"
           stroke={warningColor}
-          strokeWidth={1}
+          strokeWidth={1.5}
         />
       </LineChart>
     )
   }
+
+  const nonZeroBattery = batteryData.filter((d) => d.value > 0)
+  const pieData = nonZeroBattery.length > 0 ? nonZeroBattery : batteryData
 
   return (
     <div className="p-4">
@@ -303,11 +187,7 @@ const PerformanceAnalytics = () => {
             <Col>
               <Button
                 type="primary"
-                icon={
-                  exporting
-                    ? <LoadingOutlined />
-                    : <DownloadOutlined />
-                }
+                icon={exporting ? <LoadingOutlined /> : <DownloadOutlined />}
                 onClick={handleExport}
                 disabled={exporting}
               >
@@ -329,10 +209,7 @@ const PerformanceAnalytics = () => {
             </Col>
 
             <Col>
-              <Button
-                icon={<SyncOutlined />}
-                onClick={() => window.location.reload()}
-              >
+              <Button icon={<SyncOutlined />} onClick={fetchAnalytics}>
                 Refresh
               </Button>
             </Col>
@@ -366,7 +243,7 @@ const PerformanceAnalytics = () => {
               <div className="fade-in text-3xl font-bold" style={{ color: "var(--warning)" }}>
                 {waitingTime}
               </div>
-              <div className="text-sm text-muted">seconds</div>
+              <div className="text-sm text-muted">ticks</div>
             </Card>
           </Col>
 
@@ -399,6 +276,8 @@ const PerformanceAnalytics = () => {
                   <YAxis />
                   <Tooltip />
                   <Legend />
+                  <Bar dataKey="conflicts" name="Conflicts Avoided" fill="#F59E0B" />
+                  <Bar dataKey="deadlocks" name="Deadlocks" fill="#DC2626" />
                 </BarChart>
               </ResponsiveContainer>
             </Card>
@@ -409,7 +288,7 @@ const PerformanceAnalytics = () => {
               <ResponsiveContainer width="100%" height={250}>
                 <PieChart>
                   <Pie
-                    data={batteryData}
+                    data={pieData}
                     dataKey="value"
                     nameKey="name"
                     cx="50%"
@@ -417,7 +296,7 @@ const PerformanceAnalytics = () => {
                     outerRadius={85}
                     label
                   >
-                    {batteryData.map((entry, index) => (
+                    {pieData.map((entry, index) => (
                       <Cell
                         key={entry.name}
                         fill={
@@ -429,7 +308,7 @@ const PerformanceAnalytics = () => {
                                 ? "#16A34A"
                                 : index === 3
                                   ? "#0891B2"
-                                  : "#64748B"
+                                  : "#2563EB"
                         }
                       />
                     ))}
@@ -447,15 +326,13 @@ const PerformanceAnalytics = () => {
                 <div className="text-3xl font-bold text-success">
                   {metrics.totalTasks > 0
                     ? Math.round(
-                        ((metrics.completedTasks || 0) /
-                          metrics.totalTasks) *
-                        100
+                        ((metrics.completedTasks || 0) / metrics.totalTasks) * 100
                       )
                     : 0}
                   %
                 </div>
                 <div className="text-sm text-muted">
-                  of tasks completed
+                  of tasks completed ({metrics.completedTasks || 0} / {metrics.totalTasks || 0})
                 </div>
               </div>
             </Card>
@@ -467,49 +344,42 @@ const PerformanceAnalytics = () => {
           <h3 className="mb-3 font-semibold">Recent Experiment Results</h3>
 
           <div className="overflow-x-auto">
-            <table className="table table-sm">
+            <table className="w-full text-sm text-left">
               <thead>
-                <tr>
-                  <th>Experiment</th>
-                  <th>Strategy</th>
-                  <th>Robots</th>
-                  <th>Tasks</th>
-                  <th>Completed</th>
-                  <th>Time (s)</th>
-                  <th>Deadlocks</th>
+                <tr className="border-b border-border">
+                  <th className="py-2 px-3">Experiment</th>
+                  <th className="py-2 px-3">Strategy</th>
+                  <th className="py-2 px-3">Robots</th>
+                  <th className="py-2 px-3">Tasks</th>
+                  <th className="py-2 px-3">Completed</th>
+                  <th className="py-2 px-3">Time (s)</th>
+                  <th className="py-2 px-3">Deadlocks</th>
                 </tr>
               </thead>
 
               <tbody>
-                <tr>
-                  <td>#20261112-001</td>
-                  <td>Decentralised</td>
-                  <td>5</td>
-                  <td>50</td>
-                  <td>42</td>
-                  <td>125.3</td>
-                  <td>2</td>
-                </tr>
-
-                <tr>
-                  <td>#20261112-002</td>
-                  <td>Centralised</td>
-                  <td>5</td>
-                  <td>50</td>
-                  <td>48</td>
-                  <td>118.7</td>
-                  <td>0</td>
-                </tr>
-
-                <tr>
-                  <td>#20261112-003</td>
-                  <td>Naive</td>
-                  <td>5</td>
-                  <td>50</td>
-                  <td>35</td>
-                  <td>132.1</td>
-                  <td>8</td>
-                </tr>
+                {recentExperiments.length > 0 ? (
+                  recentExperiments.map((exp) => {
+                    const pm = exp.performance_metrics || {}
+                    return (
+                      <tr key={exp.experiment_id} className="border-b border-border">
+                        <td className="py-2 px-3">#{exp.experiment_id}</td>
+                        <td className="py-2 px-3">{exp.strategy}</td>
+                        <td className="py-2 px-3">{exp.robot_count}</td>
+                        <td className="py-2 px-3">{exp.task_count}</td>
+                        <td className="py-2 px-3">{pm.tasks_completed ?? pm.completedTasks ?? 0}</td>
+                        <td className="py-2 px-3">{exp.simulation_duration}</td>
+                        <td className="py-2 px-3">{pm.deadlocks_detected ?? 0}</td>
+                      </tr>
+                    )
+                  })
+                ) : (
+                  <tr>
+                    <td colSpan={7} className="py-4 text-center text-muted">
+                      No saved experiments yet — run one in Experiment History
+                    </td>
+                  </tr>
+                )}
               </tbody>
             </table>
           </div>

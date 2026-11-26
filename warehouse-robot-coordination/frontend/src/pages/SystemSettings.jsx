@@ -1,4 +1,3 @@
-
 import React, { useEffect, useState } from "react"
 import {
   Card,
@@ -21,71 +20,61 @@ import axios from "axios"
 const { Title, Text } = Typography
 
 const SystemSettings = () => {
-  const {
-    simulation,
-    metrics,
-    connected,
-    setSimulation,
-    setMetrics,
-    onEvent,
-  } = useStore()
+  const { connected, setConnected } = useStore()
 
   const [form] = Form.useForm()
-
-  const [warehouseWidth, setWarehouseWidth] = useState(30)
-  const [warehouseHeight, setWarehouseHeight] = useState(20)
-  const [taskCount, setTaskCount] = useState(10)
-  const [simulationSpeed, setSimulationSpeed] = useState(1)
-  const [batteryDepletion, setBatteryDepletion] = useState(1)
-  const [batteryCharge, setBatteryCharge] = useState(2)
-  const [communicationLatency, setCommunicationLatency] = useState(0)
-  const [packetLoss, setPacketLoss] = useState(0)
-  const [deadlockDetection, setDeadlockDetection] = useState(true)
-  const [strategy, setStrategy] = useState("balanced")
   const [saving, setSaving] = useState(false)
 
   const initialValues = {
     warehouse_width: 30,
     warehouse_height: 20,
     robot_count: 5,
-    task_count: 10,
+    task_count: 6,
     simulation_speed: 1,
-    battery_depletion_rate: 1,
+    battery_depletion_rate: 0.25,
     battery_charge_rate: 2,
     communication_latency: 0,
     packet_loss_percentage: 0,
     deadlock_detection: true,
-    strategy: "balanced",
+    strategy: "decentralized",
   }
 
   useEffect(() => {
     form.setFieldsValue(initialValues)
-  }, [form])
 
-  useEffect(() => {
-    if (typeof onEvent !== "function") return
-
-    const unsubscribe = onEvent((event) => {
-      if (event?.type === "settings_updated") {
-        message.success("Simulation settings updated")
-      }
-    })
-
-    return () => {
-      if (typeof unsubscribe === "function") {
-        unsubscribe()
+    const loadSettings = async () => {
+      try {
+        const resp = await axios.get("/api/status")
+        const s = resp.data
+        setConnected(true)
+        form.setFieldsValue({
+          warehouse_width: s.warehouse_width ?? 30,
+          warehouse_height: s.warehouse_height ?? 20,
+          robot_count: s.num_robots ?? 5,
+          task_count: s.default_task_count ?? 6,
+          simulation_speed: s.speed ?? 1,
+          battery_depletion_rate: s.battery_depletion_rate ?? 0.25,
+          battery_charge_rate: s.battery_charge_rate ?? 2,
+          communication_latency: s.latency ?? 0,
+          packet_loss_percentage: s.packet_loss ?? 0,
+          deadlock_detection: s.deadlock_detection ?? true,
+          strategy: s.strategy ?? "decentralized",
+        })
+      } catch (error) {
+        setConnected(false)
       }
     }
-  }, [onEvent])
+
+    loadSettings()
+  }, [form, setConnected])
 
   const onFinish = async (values) => {
     setSaving(true)
 
     try {
-      const settings = {
+      await axios.post("/api/settings/update", {
         warehouse_width: Number(values.warehouse_width),
         warehouse_height: Number(values.warehouse_height),
-        robot_count: 5,
         task_count: Number(values.task_count),
         simulation_speed: Number(values.simulation_speed),
         battery_depletion_rate: Number(values.battery_depletion_rate),
@@ -94,86 +83,23 @@ const SystemSettings = () => {
         packet_loss_percentage: Number(values.packet_loss_percentage),
         deadlock_detection: Boolean(values.deadlock_detection),
         strategy: values.strategy,
-      }
+      })
 
-      setWarehouseWidth(settings.warehouse_width)
-      setWarehouseHeight(settings.warehouse_height)
-      setTaskCount(settings.task_count)
-      setSimulationSpeed(settings.simulation_speed)
-      setBatteryDepletion(settings.battery_depletion_rate)
-      setBatteryCharge(settings.battery_charge_rate)
-      setCommunicationLatency(settings.communication_latency)
-      setPacketLoss(settings.packet_loss_percentage)
-      setDeadlockDetection(settings.deadlock_detection)
-      setStrategy(settings.strategy)
-
-      if (typeof setSimulation === "function") {
-        setSimulation((previous) => ({
-          ...(previous || {}),
-          settings: {
-            ...(previous?.settings || {}),
-            ...settings,
-          },
-        }))
-      }
-
-      if (typeof setMetrics === "function") {
-        setMetrics((previous) => ({
-          ...(previous || {}),
-          communication_latency: settings.communication_latency,
-          packet_loss_percentage: settings.packet_loss_percentage,
-        }))
-      }
-
-      // Push communication settings to the backend
-      try {
-        await axios.post("/api/simulation/set-speed", null, {
-          params: { speed: settings.simulation_speed },
-        })
-      } catch (error) {
-        console.warn("Failed to set simulation speed on backend:", error)
-      }
-
-      try {
-        await axios.post("/api/communication/set-latency", null, {
-          params: { latency: settings.communication_latency },
-        })
-      } catch (error) {
-        console.warn("Failed to set latency on backend:", error)
-      }
-
-      try {
-        await axios.post("/api/communication/set-packet-loss", null, {
-          params: { pct: settings.packet_loss_percentage },
-        })
-      } catch (error) {
-        console.warn("Failed to set packet loss on backend:", error)
-      }
-
-      message.success("Settings saved locally and applied to backend.")
+      message.success("Settings saved and applied to simulation engine.")
     } catch (error) {
-      console.error("Settings update failed:", error)
-      message.error("Unable to update settings")
+      message.error(error.response?.data?.detail || "Unable to update settings")
     } finally {
       setSaving(false)
     }
   }
 
-  const resetSettings = () => {
-    form.resetFields()
+  const resetSettings = async () => {
     form.setFieldsValue(initialValues)
-
-    setWarehouseWidth(30)
-    setWarehouseHeight(20)
-    setTaskCount(10)
-    setSimulationSpeed(1)
-    setBatteryDepletion(1)
-    setBatteryCharge(2)
-    setCommunicationLatency(0)
-    setPacketLoss(0)
-    setDeadlockDetection(true)
-    setStrategy("balanced")
-
+    try {
+      await axios.post("/api/settings/update", initialValues)
+    } catch (error) {
+      // Ignore if backend offline
+    }
     message.info("Settings restored to defaults")
   }
 
@@ -249,7 +175,7 @@ const SystemSettings = () => {
                 rules={[{ required: true, message: "Select task count" }]}
               >
                 <Select
-                  options={[5, 10, 15, 20].map((value) => ({
+                  options={[5, 6, 10, 15, 20].map((value) => ({
                     value,
                     label: `${value} tasks`,
                   }))}
@@ -285,7 +211,7 @@ const SystemSettings = () => {
                 label="Battery Depletion Rate"
                 rules={[{ required: true, message: "Enter depletion rate" }]}
               >
-                <Input type="number" min={0} step={0.1} />
+                <Input type="number" min={0} step={0.05} />
               </Form.Item>
             </Col>
 
@@ -295,7 +221,7 @@ const SystemSettings = () => {
                 label="Battery Charge Rate"
                 rules={[{ required: true, message: "Enter charge rate" }]}
               >
-                <Input type="number" min={0} step={0.1} />
+                <Input type="number" min={0} step={0.5} />
               </Form.Item>
             </Col>
           </Row>
@@ -319,15 +245,7 @@ const SystemSettings = () => {
               <Form.Item
                 name="packet_loss_percentage"
                 label="Packet Loss (%)"
-                rules={[
-                  { required: true, message: "Enter packet loss" },
-                  {
-                    type: "number",
-                    min: 0,
-                    max: 100,
-                    message: "Enter a value between 0 and 100",
-                  },
-                ]}
+                rules={[{ required: true, message: "Enter packet loss" }]}
               >
                 <Input type="number" min={0} max={100} />
               </Form.Item>
@@ -346,12 +264,10 @@ const SystemSettings = () => {
               >
                 <Radio.Group
                   options={[
-                    { label: "Balanced", value: "balanced" },
-                    { label: "Efficiency", value: "efficiency" },
-                    { label: "Safety", value: "safety" },
-                    { label: "Speed", value: "speed" },
+                    { label: "Decentralised", value: "decentralized" },
+                    { label: "Stop-and-Wait", value: "stop_and_wait" },
+                    { label: "Centralised", value: "centralized" },
                   ]}
-                  onChange={(event) => setStrategy(event.target.value)}
                 />
               </Form.Item>
             </Col>

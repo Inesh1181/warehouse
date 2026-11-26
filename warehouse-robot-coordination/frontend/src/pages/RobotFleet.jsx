@@ -1,4 +1,3 @@
-
 import React, { useEffect, useMemo, useState } from "react"
 import {
   Card,
@@ -11,8 +10,6 @@ import {
   Col,
   Statistic,
   Empty,
-  Spin,
-  Skeleton,
 } from "antd"
 import {
   SearchOutlined,
@@ -21,7 +18,6 @@ import {
   EnvironmentOutlined,
 } from "@ant-design/icons"
 import axios from "axios"
-import { useStore } from "../hooks/useStore"
 
 const { Title, Text } = Typography
 
@@ -43,8 +39,6 @@ const getRobotId = (robot, index) =>
   String(robot?.robot_id ?? robot?.id ?? `R${index + 1}`)
 
 const RobotFleet = () => {
-  const { simulation } = useStore()
-
   const [searchQuery, setSearchQuery] = useState("")
   const [selectedStatus, setSelectedStatus] = useState("all")
   const [sortBy, setSortBy] = useState("id-ascending")
@@ -57,22 +51,19 @@ const RobotFleet = () => {
 
     const pollRobotData = async () => {
       try {
-        const response = await axios.get("/api/status")
-        const robotCount = response.data?.num_robots
-
-        if (!mounted || robotCount == null) return
-
-        // /api/status returns counts only, not robot details.
-        // Robot details come from the local simulation store.
+        const response = await axios.get("/api/coordination/state")
+        const robotsMap = response.data?.robots || {}
+        if (!mounted) return
+        setBackendRobotData(Object.values(robotsMap))
       } catch (error) {
-        // Keep the last available robot data if the backend is unavailable.
+        // Keep last available robot data if backend is unreachable
       } finally {
         if (mounted) setLoading(false)
       }
     }
 
     pollRobotData()
-    const interval = setInterval(pollRobotData, 2000)
+    const interval = setInterval(pollRobotData, 1500)
 
     return () => {
       mounted = false
@@ -81,55 +72,41 @@ const RobotFleet = () => {
   }, [])
 
   const robots = useMemo(() => {
-    const localRobots = simulation?.robots
-      ? Object.values(simulation.robots)
-      : []
-
-    const source =
-      localRobots.length > 0 ? localRobots : backendRobotData
-
-    return source.slice(0, 5).map((robot, index) => {
+    return backendRobotData.slice(0, 5).map((robot, index) => {
       const id = getRobotId(robot, index)
-      const backendRobot = backendRobotData.find(
-        (item, backendIndex) => getRobotId(item, backendIndex) === id
-      )
-
-     const merged = {
-  ...backendRobot,
-  ...robot
-}
-
-      const position = getPosition(merged.position)
-      const destination = merged.destination
-        ? getPosition(merged.destination)
+      const position = getPosition(robot.position)
+      const destination = robot.destination
+        ? getPosition(robot.destination)
         : null
 
       return {
-        ...merged,
+        ...robot,
         robotId: id,
         position,
         destination,
-        battery: Number(merged.battery ?? 0),
-        status: String(merged.status ?? "idle").toLowerCase(),
+        battery: Number(robot.battery ?? 0),
+        status: String(robot.status ?? "idle").toLowerCase(),
         currentTask:
-          merged.current_task_id ??
-          merged.assigned_task_id ??
-          merged.task_id ??
+          robot.current_task_id ??
+          robot.assigned_task ??
+          robot.task_id ??
           null,
         distance: Number(
-          merged.total_distance_traveled ??
-          merged.distance_traveled ??
+          robot.total_distance_traveled ??
+          robot.distance_traveled ??
           0
         ),
-        deliveries: Number(merged.deliveries_completed ?? 0),
+        deliveries: Number(robot.deliveries_completed ?? 0),
         waitingTime: Number(
-          merged.waiting_time_total ??
-          merged.waiting_time ??
+          robot.waiting_time_total ??
+          robot.waiting_time ??
           0
         ),
+        neighbors: robot.neighbors_in_range || [],
+        reroutes: Number(robot.reroutes_count ?? 0),
       }
     })
-  }, [simulation, backendRobotData])
+  }, [backendRobotData])
 
   const filteredRobots = useMemo(() => {
     let result = robots.filter((robot) => {
@@ -161,14 +138,8 @@ const RobotFleet = () => {
         second = b.robotId
       }
 
-      if (first < second) {
-        return sortDirection === "descending" ? 1 : -1
-      }
-
-      if (first > second) {
-        return sortDirection === "descending" ? -1 : 1
-      }
-
+      if (first < second) return sortDirection === "descending" ? 1 : -1
+      if (first > second) return sortDirection === "descending" ? -1 : 1
       return 0
     })
 
@@ -180,7 +151,7 @@ const RobotFleet = () => {
   )
 
   const activeCount = robots.filter(
-    (robot) => robot.status === "moving"
+    (robot) => robot.status === "moving" || robot.status === "carrying"
   ).length
 
   const idleCount = robots.filter(
@@ -189,6 +160,7 @@ const RobotFleet = () => {
 
   const statusColors = {
     moving: "blue",
+    carrying: "geekblue",
     idle: "default",
     negotiating: "purple",
     waiting: "orange",
@@ -243,17 +215,9 @@ const RobotFleet = () => {
       key: "battery",
       width: 110,
       render: (battery) => {
-        const percentage = Math.max(
-          0,
-          Math.min(100, Math.round(battery))
-        )
-
+        const percentage = Math.max(0, Math.min(100, Math.round(battery)))
         const color =
-          percentage <= 20
-            ? "red"
-            : percentage <= 40
-              ? "orange"
-              : "green"
+          percentage <= 20 ? "red" : percentage <= 40 ? "orange" : "green"
 
         return (
           <Tag color={color} className="transition-sm">
@@ -307,7 +271,7 @@ const RobotFleet = () => {
       <div className="mb-4">
         <Title level={3}>Robot Fleet Management</Title>
         <Text type="secondary">
-          Monitor and manage the status of all five warehouse robots.
+          Monitor and manage the status of all warehouse Autonomous Mobile Robots.
         </Text>
       </div>
 
@@ -363,6 +327,7 @@ const RobotFleet = () => {
               options={[
                 { value: "all", label: "All Statuses" },
                 { value: "moving", label: "Moving" },
+                { value: "carrying", label: "Carrying" },
                 { value: "idle", label: "Idle" },
                 { value: "charging", label: "Charging" },
                 { value: "negotiating", label: "Negotiating" },
@@ -470,8 +435,15 @@ const RobotFleet = () => {
 
             <Col xs={12} md={6}>
               <Statistic
-                title="Status"
-                value={selectedRobotData.status.toUpperCase()}
+                title="P2P Neighbors in Range"
+                value={selectedRobotData.neighbors.length > 0 ? selectedRobotData.neighbors.join(", ") : "None"}
+              />
+            </Col>
+
+            <Col xs={12} md={6}>
+              <Statistic
+                title="Reroutes Triggered"
+                value={selectedRobotData.reroutes}
               />
             </Col>
           </Row>

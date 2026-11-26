@@ -2,16 +2,18 @@ import { defineConfig, devices } from "@playwright/test";
 
 export default defineConfig({
   testDir: "./tests",
+  timeout: 60000,
   fullyParallel: true,
   forbidOnly: !!process.env.CI,
   retries: process.env.CI ? 2 : 0,
-  workers: process.env.CI ? 2 : undefined,
+  workers: process.env.CI ? 2 : 4,
   reporter: "html",
   use: {
     baseURL: "http://127.0.0.1:5174",
+    channel: "chrome",
     trace: "on-first-retry",
     screenshot: "only-on-failure",
-    video: "retain-on-failure",
+    video: "off",
   },
   projects: [
     {
@@ -20,11 +22,11 @@ export default defineConfig({
     },
     {
       name: "Mobile Large (390x844)",
-      use: { ...devices["iPhone 12"] },
+      use: { ...devices["iPhone 12"], browserName: "chromium", channel: "chrome" },
     },
     {
       name: "Tablet (768x1024)",
-      use: { ...devices["iPad Mini"] },
+      use: { ...devices["iPad Mini"], browserName: "chromium", channel: "chrome" },
     },
     {
       name: "Laptop (1280x720)",

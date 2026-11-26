@@ -1,12 +1,22 @@
-"""Core simulation engine for the Warehouse Robot Fleet Coordination System.
+"""Core simulation engine for the Decentralised Warehouse Robot Fleet Coordination System.
 
-Simplified implementation avoiding Python dataclass inheritance ordering issues.
-Uses standalone dataclasses without BaseMessage inheritance.
+Implements:
+- Structured smart warehouse grid with narrow 1-cell aisles, choke-point intersections,
+  pickup/packing/charging stations, and dynamic blocked-aisle toggling.
+- Decentralized peer-to-peer (P2P) local messaging stack with configurable
+  communication radius, latency, and packet loss.
+- Space-Time Cooperative A* pathfinding with time-indexed cell & edge-swap reservations.
+- Dynamic multi-agent conflict resolution (priority negotiation, sidestepping,
+  wait-for graph deadlock detection & recovery).
+- Decentralized Contract-Net task auctioning, automatic rerouting on blocked aisles,
+  and task reassignment when a robot is blocked or low on battery.
+- Deterministic strategy benchmarking (Decentralised vs Stop-and-Wait vs Centralised).
 """
 
 import heapq
 import random
 import time
+from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -31,14 +41,29 @@ class CellType(Enum):
 class WarehouseCell:
     cell_type: CellType = CellType.EMPTY
     obstacle: bool = False
+    base_cell_type: Optional[CellType] = None
 
     def is_traversable(self) -> bool:
-        return self.cell_type in (
-            CellType.EMPTY, CellType.AISLE, CellType.CORRIDOR, CellType.INTERSECTION
-        ) and not self.obstacle
+        return (
+            self.cell_type
+            in (
+                CellType.EMPTY,
+                CellType.AISLE,
+                CellType.CORRIDOR,
+                CellType.INTERSECTION,
+                CellType.PICKUP,
+                CellType.PACKING,
+                CellType.CHARGING,
+            )
+            and not self.obstacle
+        )
 
     def is_station(self) -> bool:
-        return self.cell_type in (CellType.PICKUP, CellType.PACKING)
+        return self.cell_type in (
+            CellType.PICKUP,
+            CellType.PACKING,
+            CellType.CHARGING,
+        )
 
 
 # ─── Robot State ──────────────────────────────────────────────────────────
@@ -57,48 +82,74 @@ class RobotStatus(Enum):
 
 @dataclass
 class Robot:
-    robot_id: int
-    position: Tuple[int, int] = (0, 0)
+    robot_id: str
+    numeric_id: int
+    position: Tuple[int, int] = (1, 1)
     destination: Optional[Tuple[int, int]] = None
     status: RobotStatus = RobotStatus.IDLE
     battery: float = 100.0
     max_battery: float = 100.0
     planned_route: List[Tuple[int, int]] = field(default_factory=list)
-    assigned_task_id: Optional[int] = None
+    assigned_task_id: Optional[str] = None
+    task_phase: Optional[str] = None  # "to_pickup", "to_delivery", "to_charge"
     distance_traveled: float = 0.0
     deliveries_completed: int = 0
     waiting_time: int = 0
+    total_waiting_ticks: int = 0
+    local_priority: float = 0.5
+    comm_radius: int = 12
+    neighbor_table: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    stall_ticks: int = 0
+    reroutes_count: int = 0
 
 
-# ─── Message Types (standalone dataclasses, no inheritance) ──────────────
+# ─── Message Types ────────────────────────────────────────────────────────
 
 
 class MessageType(Enum):
-    POSITION_UPDATE = "position_update"
-    TASK_BID = "task_bid"
-    TASK_CLAIM = "task_claim"
-    PATH_PROPOSAL = "path_proposal"
-    CELL_RESERVATION = "cell_reservation"
-    CONFLICT_ALERT = "conflict_alert"
-    PRIORITY_NEGOTIATION = "priority_negotiation"
-    DEADLOCK_ALERT = "deadlock_alert"
-    REROUTE_REQUEST = "reroute_request"
-    BATTERY_WARNING = "battery_warning"
+    POSITION_UPDATE = "POSITION_UPDATE"
+    TASK_BID = "TASK_BID"
+    TASK_CLAIM = "TASK_CLAIM"
+    PATH_PROPOSAL = "PATH_PROPOSAL"
+    CELL_RESERVATION = "CELL_RESERVATION"
+    CONFLICT_ALERT = "CONFLICT_ALERT"
+    PRIORITY_NEGOTIATION = "PRIORITY_NEGOTIATION"
+    DEADLOCK_ALERT = "DEADLOCK_ALERT"
+    REROUTE_REQUEST = "REROUTE_REQUEST"
+    BATTERY_WARNING = "BATTERY_WARNING"
 
 
 @dataclass
 class Message:
     message_type: MessageType
-    sender_id: int
+    sender_id: str
     content: Dict[str, Any] = field(default_factory=dict)
     timestamp: float = field(default_factory=time.time)
+    tick: int = 0
+    deliver_at_tick: int = 0
 
 
-# ─── A* Pathfinding ───────────────────────────────────────────────────────
+# ─── Pathfinding (Spatial A* & Space-Time Cooperative A*) ────────────────
 
 
 def manhattan_distance(a: Tuple[int, int], b: Tuple[int, int]) -> int:
     return abs(a[0] - b[0]) + abs(a[1] - b[1])
+
+
+def _in_bounds_and_free(
+    pos: Tuple[int, int],
+    warehouse: Dict[Tuple[int, int], WarehouseCell],
+    width: int,
+    height: int,
+    blocked: Optional[Set[Tuple[int, int]]] = None,
+) -> bool:
+    x, y = pos
+    if x < 0 or x >= width or y < 0 or y >= height:
+        return False
+    if blocked and pos in blocked:
+        return False
+    cell = warehouse.get(pos)
+    return cell is not None and cell.is_traversable()
 
 
 def a_star_search(
@@ -107,25 +158,28 @@ def a_star_search(
     warehouse: Dict[Tuple[int, int], WarehouseCell],
     width: int,
     height: int,
+    avoid_cells: Optional[Set[Tuple[int, int]]] = None,
 ) -> Optional[List[Tuple[int, int]]]:
+    """Standard 4-directional A* using (x, y) coordinates."""
     if start == goal:
         return [start]
 
-    open_set: List[Tuple[int, Tuple[int, int]]] = [(0, start)]
-    came_from: Dict[Tuple[int, int], Optional[Tuple[int, int]]] = {}
-    g_score: Dict[Tuple[int, int], float] = {start: 0}
-    f_score: Dict[Tuple[int, int], float] = {start: manhattan_distance(start, goal)}
+    if not _in_bounds_and_free(goal, warehouse, width, height):
+        return None
+
+    open_set: List[Tuple[int, Tuple[int, int]]] = [(manhattan_distance(start, goal), start)]
+    came_from: Dict[Tuple[int, int], Tuple[int, int]] = {}
+    g_score: Dict[Tuple[int, int], int] = {start: 0}
     closed_set: Set[Tuple[int, int]] = set()
 
     while open_set:
-        current_f, current = heapq.heappop(open_set)
+        _, current = heapq.heappop(open_set)
 
         if current == goal:
-            path: List[Tuple[int, int]] = []
+            path: List[Tuple[int, int]] = [current]
             while current in came_from:
-                path.append(current)
                 current = came_from[current]
-            path.append(start)
+                path.append(current)
             path.reverse()
             return path
 
@@ -133,30 +187,114 @@ def a_star_search(
             continue
         closed_set.add(current)
 
-        r, c = current
-        neighbors: List[Tuple[int, int]] = [
-            (r - 1, c), (r + 1, c), (r, c - 1), (r, c + 1),
-        ]
-
-        for nr, nc in neighbors:
-            if nr < 0 or nr >= height or nc < 0 or nc >= width:
-                continue
-
-            neighbor_pos = (nr, nc)
-            neighbor_cell = warehouse.get(neighbor_pos)
-            if neighbor_cell is None or not neighbor_cell.is_traversable():
+        cx, cy = current
+        for nx, ny in ((cx + 1, cy), (cx - 1, cy), (cx, cy + 1), (cx, cy - 1)):
+            npos = (nx, ny)
+            if not _in_bounds_and_free(npos, warehouse, width, height, avoid_cells):
                 continue
 
             tentative_g = g_score[current] + 1
-            if neighbor_pos in g_score and tentative_g >= g_score[neighbor_pos]:
-                continue
-
-            came_from[neighbor_pos] = current
-            g_score[neighbor_pos] = tentative_g
-            f_score[neighbor_pos] = tentative_g + manhattan_distance(neighbor_pos, goal)
-            heapq.heappush(open_set, (f_score[neighbor_pos], neighbor_pos))
+            if npos not in g_score or tentative_g < g_score[npos]:
+                came_from[npos] = current
+                g_score[npos] = tentative_g
+                f_val = tentative_g + manhattan_distance(npos, goal)
+                heapq.heappush(open_set, (f_val, npos))
 
     return None
+
+
+def space_time_astar(
+    start: Tuple[int, int],
+    goal: Tuple[int, int],
+    warehouse: Dict[Tuple[int, int], WarehouseCell],
+    width: int,
+    height: int,
+    vertex_reservations: Dict[int, Set[Tuple[int, int]]],
+    edge_reservations: Dict[int, Set[Tuple[Tuple[int, int], Tuple[int, int]]]],
+    horizon: int = 16,
+    max_expansions: int = 2500,
+    stationary_obstacles: Optional[Set[Tuple[int, int]]] = None,
+) -> Optional[List[Tuple[int, int]]]:
+    """Space-Time Cooperative A* planning (x, y, t) avoiding peer reservations & swaps."""
+    if start == goal:
+        return [start]
+    if not _in_bounds_and_free(goal, warehouse, width, height):
+        return None
+    avoid_tail = {p for p in (stationary_obstacles or set()) if p != goal}
+
+    # State: (f_score, g_score, x, y, t)
+    start_h = float(manhattan_distance(start, goal))
+    open_heap: List[Tuple[float, float, int, int, int]] = [
+        (start_h, 0.0, start[0], start[1], 0)
+    ]
+    came_from: Dict[Tuple[int, int, int], Tuple[int, int, int]] = {}
+    g_score: Dict[Tuple[int, int, int], float] = {(start[0], start[1], 0): 0.0}
+    closed: Set[Tuple[int, int, int]] = set()
+    expansions = 0
+
+    while open_heap and expansions < max_expansions:
+        _, g, cx, cy, ct = heapq.heappop(open_heap)
+        state = (cx, cy, ct)
+        if state in closed:
+            continue
+        closed.add(state)
+        expansions += 1
+
+        if (cx, cy) == goal:
+            path: List[Tuple[int, int]] = []
+            cur = state
+            while cur in came_from:
+                path.append((cur[0], cur[1]))
+                cur = came_from[cur]
+            path.append(start)
+            path.reverse()
+            return path
+
+        # Beyond reservation horizon, fall back to spatial A* from (cx, cy)
+        if ct >= horizon:
+            tail = a_star_search((cx, cy), goal, warehouse, width, height, avoid_cells=avoid_tail)
+            if tail:
+                prefix: List[Tuple[int, int]] = []
+                cur = state
+                while cur in came_from:
+                    prefix.append((cur[0], cur[1]))
+                    cur = came_from[cur]
+                prefix.append(start)
+                prefix.reverse()
+                return prefix + tail[1:]
+            continue
+
+        nt = ct + 1
+        reserved_v = vertex_reservations.get(nt, set())
+        reserved_e = edge_reservations.get(ct, set())
+
+        # Explore 4 moves + wait in place
+        candidates = [
+            (cx + 1, cy, 1.0),
+            (cx - 1, cy, 1.0),
+            (cx, cy + 1, 1.0),
+            (cx, cy - 1, 1.0),
+            (cx, cy, 1.15),  # Wait in place slightly penalized vs moving
+        ]
+        for nx, ny, step_cost in candidates:
+            npos = (nx, ny)
+            if not _in_bounds_and_free(npos, warehouse, width, height):
+                continue
+            if npos in reserved_v:
+                continue
+            if ((cx, cy), npos) in reserved_e:
+                continue
+
+            next_state = (nx, ny, nt)
+            tentative_g = g + step_cost
+            if next_state not in g_score or tentative_g < g_score[next_state]:
+                came_from[next_state] = state
+                g_score[next_state] = tentative_g
+                f_val = tentative_g + manhattan_distance(npos, goal)
+                heapq.heappush(open_heap, (f_val, tentative_g, nx, ny, nt))
+
+    # Fallback to spatial A* if space-time search hits cap
+    return a_star_search(start, goal, warehouse, width, height, avoid_cells=avoid_tail)
 
 
 # ─── Simulation Engine ────────────────────────────────────────────────────
@@ -165,152 +303,644 @@ def a_star_search(
 class SimulationEngine:
     def __init__(
         self,
-        width: int = 20,
-        height: int = 30,
+        width: int = 30,
+        height: int = 20,
         num_robots: int = 5,
-        num_tasks: int = 10,
-        grid_shelf_ratio: float = 0.3,
+        num_tasks: int = 6,
         communication_latency: float = 0.0,
         packet_loss: float = 0.0,
+        seed: Optional[int] = None,
     ):
-        self.width = width
-        self.height = height
-        self.num_robots = num_robots
-        self.num_tasks = num_tasks
-        self.grid_shelf_ratio = grid_shelf_ratio
-        self.communication_latency = communication_latency
-        self.packet_loss = packet_loss
+        self.width = max(10, int(width))
+        self.height = max(10, int(height))
+        self.num_robots = max(1, min(20, int(num_robots)))
+        self.default_task_count = max(1, int(num_tasks))
+        self.communication_latency = max(0.0, float(communication_latency))  # ms
+        self.packet_loss = max(0.0, min(100.0, float(packet_loss)))  # % 0-100
+        self.battery_depletion_rate: float = 0.25
+        self.battery_charge_rate: float = 2.0
+        self.deadlock_detection_enabled: bool = True
+        self.seed = seed if seed is not None else 42
+
         self.tick_count: int = 0
-
-        # Build warehouse
-        self.warehouse: Dict[Tuple[int, int], WarehouseCell] = {}
-        self._build_warehouse()
-
-        # Initialize robots
-        self.robots: Dict[int, Robot] = {}
-        self._initialize_robots()
-
-        # Initialize tasks
-        self.tasks: Dict[int, Dict[str, Any]] = {}
-        self._initialize_tasks()
-
-        # Simulation state
         self.running: bool = False
         self.paused: bool = True
         self.speed_multiplier: float = 1.0
+        self.active_strategy: str = "decentralized"  # decentralized | stop_and_wait | centralized
 
-        # Coordination
-        self.active_strategy: str = "decentralized"
-        self.messages: List[Message] = []
-        self.reserved_cells: Set[Tuple[int, int]] = set()
+        # Environment
+        self.warehouse: Dict[Tuple[int, int], WarehouseCell] = {}
+        self.pickup_stations: List[Tuple[int, int]] = []
+        self.delivery_stations: List[Tuple[int, int]] = []
+        self.charging_stations: List[Tuple[int, int]] = []
+        self.blocked_cells: Set[Tuple[int, int]] = set()
+        self._build_warehouse()
+
+        # Fleet & tasks
+        self.robots: Dict[str, Robot] = {}
+        self._initialize_robots()
+
+        self.tasks: Dict[str, Dict[str, Any]] = {}
+        self._task_seq: int = 0
+        self._initialize_tasks(self.default_task_count)
+
+        # Decentralized network & coordination logs
+        self.messages: deque = deque(maxlen=500)
+        self._pending_messages: List[Message] = []
+        self.wait_for_graph: Dict[str, List[str]] = {}
+        self.reserved_cells: Dict[str, List[Tuple[int, int]]] = {}
+        self.metrics_history: deque = deque(maxlen=120)
 
         # Analytics
-        self.metrics: Dict[str, Any] = {
+        self.metrics: Dict[str, Any] = self._fresh_metrics()
+        self._record_history_point()
+
+    def _fresh_metrics(self) -> Dict[str, Any]:
+        return {
             "ticks_performed": 0,
             "tasks_completed": 0,
             "total_distance_traveled": 0.0,
             "deadlocks_detected": 0,
+            "deadlocks_recovered": 0,
             "conflicts_avoided": 0,
+            "collisions_occurred": 0,
+            "reroutes_triggered": 0,
             "messages_sent": 0,
             "robot_waiting_time": 0,
+            "active_robots": 0,
+            "idle_robots": len(self.robots),
+            "charging_robots": 0,
+            "start_time": time.time(),
         }
 
-        # Network conditions
-        self._latency_tick_counter: int = 0
-        self._packet_loss_counter: int = 0
+    # ── Warehouse Layout ──────────────────────────────────────────────────
 
     def _build_warehouse(self):
-        for r in range(self.height):
-            for c in range(self.width):
-                rand = random.random()
-                if rand < self.grid_shelf_ratio:
-                    cell_type = CellType.SHELF
-                elif rand < self.grid_shelf_ratio * 0.6:
-                    cell_type = CellType.OBSTACLE
-                elif rand < self.grid_shelf_ratio * 0.8 + 0.2:
-                    cell_type = CellType.AISLE
-                elif rand < self.grid_shelf_ratio * 0.9 + 0.25:
-                    cell_type = CellType.CORRIDOR
-                elif rand < self.grid_shelf_ratio * 0.95 + 0.28:
-                    cell_type = CellType.INTERSECTION
-                elif rand < 0.7:
-                    cell_type = CellType.PICKUP
-                elif rand < 0.72:
-                    cell_type = CellType.PACKING
-                elif rand < 0.78:
-                    cell_type = CellType.CHARGING
+        self.warehouse = {}
+        self.pickup_stations = []
+        self.delivery_stations = []
+        self.charging_stations = []
+        self.blocked_cells = set()
+
+        mid_y = self.height // 2
+        mid_x = self.width // 2
+
+        for y in range(self.height):
+            for x in range(self.width):
+                # Outer walls
+                if x == 0 or x == self.width - 1 or y == 0 or y == self.height - 1:
+                    cell = WarehouseCell(CellType.OBSTACLE, obstacle=True, base_cell_type=CellType.OBSTACLE)
+                # Horizontal main corridors (top, middle, bottom)
+                elif y in (1, 2, mid_y, self.height - 3, self.height - 2):
+                    if x % 4 == 1 or x in (1, mid_x, self.width - 2):
+                        cell = WarehouseCell(CellType.INTERSECTION, base_cell_type=CellType.INTERSECTION)
+                    else:
+                        cell = WarehouseCell(CellType.CORRIDOR, base_cell_type=CellType.CORRIDOR)
+                # Vertical aisles every 4 columns + left/right/mid arteries
+                elif x % 4 == 1 or x in (1, mid_x, self.width - 2):
+                    cell = WarehouseCell(CellType.AISLE, base_cell_type=CellType.AISLE)
+                # Shelf bays between aisles (leaving narrow 1-cell choke-point aisles)
                 else:
-                    cell_type = CellType.EMPTY
-                self.warehouse[(r, c)] = WarehouseCell(cell_type=cell_type)
+                    cell = WarehouseCell(CellType.SHELF, obstacle=True, base_cell_type=CellType.SHELF)
 
-        # Ensure traversable path from top-left to bottom-right
-        for i in range(0, self.height, 3):
-            for j in range(0, self.width, 5):
-                if (i, j) in self.warehouse:
-                    self.warehouse[(i, j)].cell_type = CellType.AISLE
-                    self.warehouse[(i, j)].obstacle = False
+                self.warehouse[(x, y)] = cell
 
-    def _find_traversable_position(self, start_r: int = 1, start_c: int = 1) -> Tuple[int, int]:
-        """Find the first traversable position near the given starting coordinates."""
-        for r in range(start_r, min(start_r + 5, self.height)):
-            for c in range(start_c, min(start_c + 5, self.width)):
-                pos = (r, c)
-                if pos in self.warehouse and self.warehouse[pos].is_traversable():
-                    return pos
-        # Fallback: scan entire warehouse
-        for r in range(self.height):
-            for c in range(self.width):
-                pos = (r, c)
-                if pos in self.warehouse and self.warehouse[pos].is_traversable():
-                    return pos
-        # Absolute last resort
-        return (1, 1)
+        # Place Pickup stations along upper aisle entrances (y = 2)
+        for x in range(2, self.width - 2, 4):
+            pos = (x, 2)
+            if pos in self.warehouse and self.warehouse[pos].is_traversable():
+                self.warehouse[pos] = WarehouseCell(CellType.PICKUP, base_cell_type=CellType.PICKUP)
+                self.pickup_stations.append(pos)
+
+        # Place Delivery/Packing stations along lower aisle entrances (y = height - 3)
+        for x in range(3, self.width - 2, 4):
+            pos = (x, self.height - 3)
+            if pos in self.warehouse and self.warehouse[pos].is_traversable():
+                self.warehouse[pos] = WarehouseCell(CellType.PACKING, base_cell_type=CellType.PACKING)
+                self.delivery_stations.append(pos)
+
+        # Place Charging docks along bottom-left corridor (y = height - 2)
+        for x in range(2, min(8, self.width - 2)):
+            pos = (x, self.height - 2)
+            if pos in self.warehouse and self.warehouse[pos].is_traversable():
+                self.warehouse[pos] = WarehouseCell(CellType.CHARGING, base_cell_type=CellType.CHARGING)
+                self.charging_stations.append(pos)
+
+    def toggle_obstacle(self, x: int, y: int) -> Dict[str, Any]:
+        """Toggle a dynamic aisle blockage at (x, y) and trigger peer rerouting."""
+        pos = (x, y)
+        if x <= 0 or x >= self.width - 1 or y <= 0 or y >= self.height - 1:
+            return {"changed": False, "reason": "Cannot modify perimeter wall"}
+        cell = self.warehouse.get(pos)
+        if cell is None:
+            return {"changed": False, "reason": "Out of bounds"}
+        if cell.base_cell_type == CellType.SHELF:
+            return {"changed": False, "reason": "Static shelf cell"}
+        if any(r.position == pos for r in self.robots.values()):
+            return {"changed": False, "reason": "Robot currently occupies cell"}
+
+        if pos in self.blocked_cells:
+            self.blocked_cells.remove(pos)
+            restored = cell.base_cell_type or CellType.AISLE
+            cell.cell_type = restored
+            cell.obstacle = False
+            blocked_now = False
+        else:
+            self.blocked_cells.add(pos)
+            cell.cell_type = CellType.OBSTACLE
+            cell.obstacle = True
+            blocked_now = True
+            self._handle_blocked_aisle(pos)
+
+        return {"changed": True, "x": x, "y": y, "blocked": blocked_now}
+
+    def _handle_blocked_aisle(self, blocked_pos: Tuple[int, int]):
+        """When an aisle becomes blocked, affected AMRs emit REROUTE_REQUEST and replan or release task."""
+        for robot in self.robots.values():
+            needs_reroute = (
+                blocked_pos in robot.planned_route
+                or robot.destination == blocked_pos
+            )
+            if not needs_reroute:
+                continue
+
+            self.metrics["reroutes_triggered"] += 1
+            robot.reroutes_count += 1
+            self._emit_message(
+                MessageType.REROUTE_REQUEST,
+                robot.robot_id,
+                {
+                    "robot_id": robot.robot_id,
+                    "blocked_cell": list(blocked_pos),
+                    "task_id": robot.assigned_task_id,
+                    "reason": "aisle_blocked",
+                },
+            )
+
+            if robot.destination == blocked_pos and robot.task_phase == "to_pickup":
+                # Pickup point blocked -> release task or pick nearest alternate pickup
+                self._release_robot_task(robot)
+            elif robot.destination:
+                new_route = self._plan_route(robot, robot.destination)
+                if new_route and len(new_route) > 1:
+                    robot.planned_route = new_route[1:]
+                else:
+                    # Path completely cut off -> release task for reassignment
+                    self._release_robot_task(robot)
+
+    def _release_robot_task(self, robot: Robot):
+        if robot.assigned_task_id and robot.assigned_task_id in self.tasks:
+            task = self.tasks[robot.assigned_task_id]
+            if task["status"] not in ("completed", "failed"):
+                task["status"] = "pending"
+                task["assigned_robot"] = None
+        robot.assigned_task_id = None
+        robot.task_phase = None
+        robot.destination = None
+        robot.planned_route = []
+        robot.status = RobotStatus.IDLE
+
+    # ── Robot Initialization & Management ─────────────────────────────────
+
+    def _traversable_positions(self) -> List[Tuple[int, int]]:
+        return [
+            pos
+            for pos, cell in self.warehouse.items()
+            if cell.is_traversable()
+        ]
 
     def _initialize_robots(self):
         self.robots = {}
+        # Spread initial robots across corridors so overlapping paths occur cleanly
+        preferred_starts = [
+            (1, 1),
+            (self.width - 2, 1),
+            (1, self.height // 2),
+            (self.width - 2, self.height // 2),
+            (self.width // 2, self.height - 2),
+        ]
+        traversable = self._traversable_positions()
+        used: Set[Tuple[int, int]] = set()
+
         for i in range(self.num_robots):
-            # Find a traversable position for each robot, spreading them out
-            base_r = 1 + (i // 3) * 4  # Spread across rows
-            base_c = 1 + (i % 3) * 6   # Spread across columns
-            start_pos = self._find_traversable_position(base_r, base_c)
-            robot_id = i + 1
-            self.robots[robot_id] = Robot(
-                robot_id=robot_id,
-                position=start_pos,
+            rid = f"R{i + 1}"
+            start = preferred_starts[i] if i < len(preferred_starts) else None
+            if not start or start not in self.warehouse or not self.warehouse[start].is_traversable() or start in used:
+                # Pick first unused traversable position
+                start = next((p for p in traversable if p not in used), (1, 1))
+            used.add(start)
+            self.robots[rid] = Robot(
+                robot_id=rid,
+                numeric_id=i + 1,
+                position=start,
                 status=RobotStatus.IDLE,
-                battery=100.0,
+                battery=round(92.0 + (i * 1.5) % 8.0, 1),
+                local_priority=round(1.0 - i * 0.1, 2),
             )
 
-    def _initialize_tasks(self):
+    def add_robot(self) -> Optional[Robot]:
+        if len(self.robots) >= 5:
+            return None
+        existing_nums = {r.numeric_id for r in self.robots.values()}
+        next_num = next(n for n in range(1, 25) if n not in existing_nums)
+        rid = f"R{next_num}"
+        occupied = {r.position for r in self.robots.values()}
+        traversable = self._traversable_positions()
+        start = next((p for p in traversable if p not in occupied), (1, 1))
+        robot = Robot(
+            robot_id=rid,
+            numeric_id=next_num,
+            position=start,
+            status=RobotStatus.IDLE,
+            battery=100.0,
+            local_priority=max(0.2, round(1.0 - next_num * 0.1, 2)),
+        )
+        self.robots[rid] = robot
+        return robot
+
+    def remove_robot(self, robot_id: Optional[str] = None) -> Optional[str]:
+        if len(self.robots) <= 1:
+            return None
+        if robot_id is None or robot_id not in self.robots:
+            # Remove highest numeric id
+            target_id = max(self.robots.keys(), key=lambda k: self.robots[k].numeric_id)
+        else:
+            target_id = robot_id
+        robot = self.robots[target_id]
+        self._release_robot_task(robot)
+        del self.robots[target_id]
+        return target_id
+
+    def reset_robots(self):
+        self._initialize_robots()
+        for task in self.tasks.values():
+            if task["status"] not in ("completed", "failed"):
+                task["status"] = "pending"
+                task["assigned_robot"] = None
+
+    # ── Task Management ───────────────────────────────────────────────────
+
+    def _random_station_or_cell(self, preferred: List[Tuple[int, int]]) -> Tuple[int, int]:
+        valid = [p for p in preferred if p in self.warehouse and self.warehouse[p].is_traversable()]
+        if valid:
+            return random.choice(valid)
+        trav = self._traversable_positions()
+        return random.choice(trav) if trav else (1, 1)
+
+    def _initialize_tasks(self, count: int):
         self.tasks = {}
-        for i in range(1, self.num_tasks + 1):
-            pickup_r = random.randint(1, 4)
-            pickup_c = random.randint(1, self.width // 2 - 1)
-            pickup_pos = (pickup_r, pickup_c)
-            delivery_r = random.randint(self.height - 4, self.height - 2)
-            delivery_c = random.randint(self.width // 2 + 1, self.width - 2)
-            delivery_pos = (delivery_r, delivery_c)
+        self._task_seq = 0
+        rng = random.Random(self.seed)
+        pickups = [p for p in self.pickup_stations if self.warehouse[p].is_traversable()]
+        deliveries = [d for d in self.delivery_stations if self.warehouse[d].is_traversable()]
+        trav = self._traversable_positions()
 
-            # Ensure traversable
-            for _ in range(self.width * self.height):
-                if self.warehouse.get(pickup_pos, WarehouseCell()).is_traversable():
-                    break
-                pickup_pos = (pickup_r, (pickup_c + 1) % (self.width // 2))
-            for _ in range(self.width * self.height):
-                if self.warehouse.get(delivery_pos, WarehouseCell()).is_traversable():
-                    break
-                delivery_pos = (delivery_r, (delivery_c - 1) % (self.width // 2 + 1))
+        for _ in range(count):
+            p_loc = rng.choice(pickups) if pickups else rng.choice(trav)
+            d_loc = rng.choice(deliveries) if deliveries else rng.choice(trav)
+            if d_loc == p_loc and len(trav) > 1:
+                d_loc = next((c for c in trav if c != p_loc), d_loc)
+            self._create_task_record(p_loc, d_loc, priority=rng.choice([1, 2, 3]))
 
-            task_id = i
-            self.tasks[task_id] = {
-                "task_id": task_id,
-                "pickup_location": pickup_pos,
-                "delivery_location": delivery_pos,
-                "priority": random.choice([1, 2, 3]),
-                "status": "pending",
-                "assigned_robot": None,
-                "created_tick": self.tick_count,
+    def _create_task_record(
+        self,
+        pickup: Tuple[int, int],
+        delivery: Tuple[int, int],
+        priority: int = 2,
+    ) -> Dict[str, Any]:
+        self._task_seq += 1
+        task_id = f"T-{self._task_seq:03d}"
+        task = {
+            "task_id": task_id,
+            "pickup_location": pickup,
+            "delivery_location": delivery,
+            "priority": max(1, min(3, int(priority))),
+            "status": "pending",
+            "assigned_robot": None,
+            "created_tick": self.tick_count,
+            "creation_time": time.time(),
+            "completed_tick": None,
+        }
+        self.tasks[task_id] = task
+        return task
+
+    def create_task_manual(
+        self,
+        pickup_x: Optional[int] = None,
+        pickup_y: Optional[int] = None,
+        delivery_x: Optional[int] = None,
+        delivery_y: Optional[int] = None,
+        priority: int = 2,
+    ) -> Dict[str, Any]:
+        if pickup_x is not None and pickup_y is not None:
+            p = (int(pickup_x), int(pickup_y))
+            if not _in_bounds_and_free(p, self.warehouse, self.width, self.height):
+                p = self._nearest_traversable(p)
+        else:
+            p = self._random_station_or_cell(self.pickup_stations)
+
+        if delivery_x is not None and delivery_y is not None:
+            d = (int(delivery_x), int(delivery_y))
+            if not _in_bounds_and_free(d, self.warehouse, self.width, self.height):
+                d = self._nearest_traversable(d)
+        else:
+            d = self._random_station_or_cell(self.delivery_stations)
+
+        return self._create_task_record(p, d, priority=priority)
+
+    def _nearest_traversable(self, target: Tuple[int, int]) -> Tuple[int, int]:
+        trav = self._traversable_positions()
+        if not trav:
+            return (1, 1)
+        return min(trav, key=lambda pos: manhattan_distance(pos, target))
+
+    def generate_random_tasks(self, count: Optional[int] = None) -> List[Dict[str, Any]]:
+        n = self.default_task_count if count is None else max(1, min(50, int(count)))
+        created = []
+        for _ in range(n):
+            p = self._random_station_or_cell(self.pickup_stations)
+            d = self._random_station_or_cell(self.delivery_stations)
+            if d == p:
+                d = self._random_station_or_cell(self._traversable_positions())
+            created.append(self._create_task_record(p, d, priority=random.choice([1, 2, 3])))
+        return created
+
+    def cancel_task(self, task_id: str) -> bool:
+        task = self.tasks.get(task_id)
+        if not task:
+            return False
+        if task["status"] in ("completed", "failed"):
+            return False
+        rid = task.get("assigned_robot")
+        if rid and rid in self.robots:
+            robot = self.robots[rid]
+            if robot.assigned_task_id == task_id:
+                robot.assigned_task_id = None
+                robot.task_phase = None
+                robot.destination = None
+                robot.planned_route = []
+                robot.status = RobotStatus.IDLE
+        task["status"] = "failed"
+        task["assigned_robot"] = None
+        return True
+
+    # ── Decentralized Task Auction ────────────────────────────────────────
+
+    def assign_tasks_auto(self) -> Dict[str, Any]:
+        """Contract-Net decentralized task bidding & claiming."""
+        pending = sorted(
+            [t for t in self.tasks.values() if t["status"] == "pending"],
+            key=lambda t: (-t["priority"], t["created_tick"]),
+        )
+        if not pending:
+            return {"assigned": 0, "details": []}
+
+        details: List[Dict[str, Any]] = []
+        eligible_robots = [
+            r
+            for r in self.robots.values()
+            if r.assigned_task_id is None
+            and r.status == RobotStatus.IDLE
+            and r.battery >= 15.0
+        ]
+
+        for task in pending:
+            if not eligible_robots:
+                break
+
+            pickup = task["pickup_location"]
+            bids: List[Tuple[float, Robot, List[Tuple[int, int]]]] = []
+
+            for robot in eligible_robots:
+                route = self._plan_route(robot, pickup)
+                if not route:
+                    continue
+                dist = len(route) - 1
+                energy_cost = dist * self.battery_depletion_rate + (100.0 - robot.battery) * 0.05
+                # Priority bonus: higher priority tasks incentivize faster/fuller robots
+                bid = dist * 1.0 + energy_cost * 0.5
+                bids.append((bid, robot, route))
+
+                self._emit_message(
+                    MessageType.TASK_BID,
+                    robot.robot_id,
+                    {
+                        "robot_id": robot.robot_id,
+                        "task_id": task["task_id"],
+                        "bid_value": round(bid, 2),
+                        "distance": dist,
+                    },
+                )
+
+            if not bids:
+                continue
+
+            bids.sort(key=lambda item: item[0])
+            best_bid, winner, best_route = bids[0]
+
+            winner.assigned_task_id = task["task_id"]
+            winner.task_phase = "to_pickup"
+            winner.destination = pickup
+            winner.planned_route = best_route[1:]
+            winner.status = RobotStatus.MOVING
+
+            task["assigned_robot"] = winner.robot_id
+            task["status"] = "moving_to_pickup"
+            eligible_robots.remove(winner)
+
+            self._emit_message(
+                MessageType.TASK_CLAIM,
+                winner.robot_id,
+                {
+                    "robot_id": winner.robot_id,
+                    "task_id": task["task_id"],
+                    "bid_value": round(best_bid, 2),
+                },
+            )
+            details.append(
+                {
+                    "task_id": task["task_id"],
+                    "robot_id": winner.robot_id,
+                    "bid": round(best_bid, 2),
+                    "route_length": len(winner.planned_route),
+                }
+            )
+
+        return {"assigned": len(details), "details": details}
+
+    # ── Route Planning ────────────────────────────────────────────────────
+
+    def _build_peer_reservations(
+        self, robot: Robot
+    ) -> Tuple[
+        Dict[int, Set[Tuple[int, int]]],
+        Dict[int, Set[Tuple[Tuple[int, int], Tuple[int, int]]]],
+        Set[Tuple[int, int]],
+    ]:
+        """Build time-indexed vertex and edge-swap reservations from robot's local P2P neighbor_table."""
+        vertex_res: Dict[int, Set[Tuple[int, int]]] = defaultdict(set)
+        edge_res: Dict[int, Set[Tuple[Tuple[int, int], Tuple[int, int]]]] = defaultdict(set)
+        stationary_cells: Set[Tuple[int, int]] = set()
+
+        my_prio = self._effective_priority(robot)
+
+        for peer_id, info in robot.neighbor_table.items():
+            if peer_id == robot.robot_id:
+                continue
+            peer_obj = self.robots.get(peer_id)
+            if not peer_obj:
+                continue
+            peer_prio = self._effective_priority(peer_obj)
+            # Yield to higher priority peers, or any stationary/charging peer at t=1
+            peer_pos = tuple(info.get("position", peer_obj.position))
+            peer_route = [tuple(p) for p in info.get("next_cells", [])]
+
+            if not peer_route:
+                # Stationary peer occupies its current cell across entire horizon
+                stationary_cells.add(peer_pos)
+                for t in range(1, 17):
+                    vertex_res[t].add(peer_pos)
+                continue
+
+            # Reserve t=1 always if peer is higher priority, and reserve future path slots
+            if peer_prio >= my_prio:
+                prev = peer_pos
+                for step_idx, cell in enumerate(peer_route[:12], start=1):
+                    vertex_res[step_idx].add(cell)
+                    edge_res[step_idx - 1].add((cell, prev))
+                    prev = cell
+            else:
+                # Even for lower-priority peer, avoid their immediate current cell at t=1
+                vertex_res[1].add(peer_pos)
+
+        return vertex_res, edge_res, stationary_cells
+
+    def _effective_priority(self, robot: Robot) -> Tuple[int, int, int, int]:
+        """Higher tuple wins priority negotiation."""
+        carrying = 1 if robot.task_phase == "to_delivery" else 0
+        task_prio = 0
+        if robot.assigned_task_id and robot.assigned_task_id in self.tasks:
+            task_prio = self.tasks[robot.assigned_task_id]["priority"]
+        remaining = -len(robot.planned_route) if robot.planned_route else -999
+        return (carrying, task_prio, remaining, -robot.numeric_id)
+
+    def _plan_route(self, robot: Robot, goal: Tuple[int, int]) -> Optional[List[Tuple[int, int]]]:
+        if self.active_strategy == "decentralized":
+            v_res, e_res, stat = self._build_peer_reservations(robot)
+            return space_time_astar(
+                robot.position,
+                goal,
+                self.warehouse,
+                self.width,
+                self.height,
+                v_res,
+                e_res,
+                stationary_obstacles=stat,
+            )
+        elif self.active_strategy == "centralized":
+            # Centralized avoids current positions of idle/charging robots
+            occupied = {
+                r.position
+                for rid, r in self.robots.items()
+                if rid != robot.robot_id and r.status in (RobotStatus.IDLE, RobotStatus.CHARGING)
             }
+            return a_star_search(
+                robot.position,
+                goal,
+                self.warehouse,
+                self.width,
+                self.height,
+                avoid_cells=occupied,
+            )
+        else:
+            # stop_and_wait: naive static shortest path
+            return a_star_search(
+                robot.position,
+                goal,
+                self.warehouse,
+                self.width,
+                self.height,
+            )
+
+    # ── P2P Communication ─────────────────────────────────────────────────
+
+    def _emit_message(self, msg_type: MessageType, sender_id: str, content: Dict[str, Any]):
+        # Packet loss simulation
+        if self.packet_loss > 0 and random.random() * 100.0 < self.packet_loss:
+            return
+        delay_ticks = int(self.communication_latency // 100)
+        msg = Message(
+            message_type=msg_type,
+            sender_id=sender_id,
+            content=content,
+            timestamp=time.time(),
+            tick=self.tick_count,
+            deliver_at_tick=self.tick_count + delay_ticks,
+        )
+        self._pending_messages.append(msg)
+        self.metrics["messages_sent"] += 1
+
+    def _deliver_p2p_messages(self):
+        remaining: List[Message] = []
+        delivered: List[Message] = []
+        for msg in self._pending_messages:
+            if msg.deliver_at_tick <= self.tick_count:
+                delivered.append(msg)
+            else:
+                remaining.append(msg)
+        self._pending_messages = remaining
+
+        for msg in delivered:
+            self.messages.append(msg)
+            if msg.message_type == MessageType.POSITION_UPDATE:
+                sender = self.robots.get(msg.sender_id)
+                if not sender:
+                    continue
+                for peer in self.robots.values():
+                    if peer.robot_id == msg.sender_id:
+                        continue
+                    if manhattan_distance(peer.position, sender.position) <= peer.comm_radius:
+                        peer.neighbor_table[msg.sender_id] = {
+                            "position": msg.content["position"],
+                            "next_cells": msg.content.get("next_cells", []),
+                            "status": msg.content.get("status"),
+                            "battery": msg.content.get("battery"),
+                            "tick": msg.tick,
+                        }
+
+    def _broadcast_positions(self):
+        self.reserved_cells = {}
+        for robot in self.robots.values():
+            next_cells = [list(c) for c in robot.planned_route[:4]]
+            self.reserved_cells[robot.robot_id] = list(robot.planned_route[:4])
+            # Immediate local mesh fallback so neighbor_table stays fresh even at 0 latency
+            if self.communication_latency == 0 and self.packet_loss == 0:
+                for peer in self.robots.values():
+                    if peer.robot_id == robot.robot_id:
+                        continue
+                    if manhattan_distance(peer.position, robot.position) <= peer.comm_radius:
+                        peer.neighbor_table[robot.robot_id] = {
+                            "position": list(robot.position),
+                            "next_cells": next_cells,
+                            "status": robot.status.name.lower(),
+                            "battery": round(robot.battery, 1),
+                            "tick": self.tick_count,
+                        }
+            # Emit position update message periodically or while moving
+            if robot.status != RobotStatus.IDLE or self.tick_count % 3 == 0:
+                self._emit_message(
+                    MessageType.POSITION_UPDATE,
+                    robot.robot_id,
+                    {
+                        "robot_id": robot.robot_id,
+                        "position": list(robot.position),
+                        "next_cells": next_cells,
+                        "status": robot.status.name.lower(),
+                        "battery": round(robot.battery, 1),
+                    },
+                )
+
+    # ── Simulation Control & Tick ─────────────────────────────────────────
 
     def start(self):
         self.running = True
@@ -320,237 +950,58 @@ class SimulationEngine:
         self.paused = True
 
     def resume(self):
+        self.running = True
         self.paused = False
 
     def stop(self):
         self.running = False
         self.paused = True
-        self.tick_count = 0
 
     def reset(self):
-        self.start()
-        self._initialize_robots()
-        self._initialize_tasks()
-        self.messages = []
-        self.reserved_cells = set()
         self.tick_count = 0
-        self.metrics = {
-            "ticks_performed": 0,
-            "tasks_completed": 0,
-            "total_distance_traveled": 0.0,
-            "deadlocks_detected": 0,
-            "conflicts_avoided": 0,
-            "messages_sent": 0,
-            "robot_waiting_time": 0,
-        }
+        self.running = False
+        self.paused = True
+        self._build_warehouse()
+        self._initialize_robots()
+        self._initialize_tasks(self.default_task_count)
+        self.messages.clear()
+        self._pending_messages.clear()
+        self.wait_for_graph = {}
+        self.reserved_cells = {}
+        self.metrics_history.clear()
+        self.metrics = self._fresh_metrics()
+        self._record_history_point()
+
+    def reset_warehouse(self):
+        self._build_warehouse()
+        self._initialize_robots()
+        self._initialize_tasks(self.default_task_count)
+        self.metrics = self._fresh_metrics()
+        self._record_history_point()
 
     def set_speed(self, speed: float):
-        self.speed_multiplier = max(0.1, min(3.0, speed))
+        self.speed_multiplier = max(0.25, min(5.0, float(speed)))
 
-    def add_robot(self):
-        new_id = max(self.robots.keys()) + 1 if self.robots else 1
-        for r in range(1, 5):
-            for c in range(1, self.width - 1):
-                pos = (r, c)
-                if pos in self.warehouse and self.warehouse[pos].is_traversable():
-                    self.robots[new_id] = Robot(
-                        robot_id=new_id, position=pos, status=RobotStatus.IDLE, battery=100.0,
-                    )
-                    return
-        self.robots[new_id] = Robot(robot_id=new_id, position=(1, 1), status=RobotStatus.IDLE)
+    def set_strategy(self, strategy: str):
+        normalized = strategy.strip().lower()
+        if normalized == "naive":
+            normalized = "stop_and_wait"
+        if normalized in ("decentralized", "stop_and_wait", "centralized"):
+            self.active_strategy = normalized
 
-    def remove_robot(self):
-        if self.robots:
-            last_id = max(self.robots.keys())
-            del self.robots[last_id]
+    def set_latency(self, latency: float):
+        self.communication_latency = max(0.0, float(latency))
 
-    def reset_robots(self):
-        self._initialize_robots()
-        for task in self.tasks.values():
-            task["status"] = "pending"
-            task["assigned_robot"] = None
+    def set_packet_loss(self, pct: float):
+        self.packet_loss = max(0.0, min(100.0, float(pct)))
 
-    def create_task_manual(self) -> Dict[str, Any]:
-        pickup_r = random.randint(1, 4)
-        pickup_c = random.randint(1, self.width // 2 - 1)
-        pickup_pos = (pickup_r, pickup_c)
-        delivery_r = random.randint(self.height - 4, self.height - 2)
-        delivery_c = random.randint(self.width // 2 + 1, self.width - 2)
-        delivery_pos = (delivery_r, delivery_c)
-
-        for _ in range(self.width * self.height):
-            if self.warehouse.get(pickup_pos, WarehouseCell()).is_traversable():
-                break
-            pickup_pos = (pickup_r, (pickup_c + 1) % (self.width // 2))
-        for _ in range(self.width * self.height):
-            if self.warehouse.get(delivery_pos, WarehouseCell()).is_traversable():
-                break
-            delivery_pos = (delivery_r, (delivery_c - 1) % (self.width // 2 + 1))
-
-        task_id = max(self.tasks.keys()) + 1 if self.tasks else 1
-        self.tasks[task_id] = {
-            "task_id": task_id,
-            "pickup_location": pickup_pos,
-            "delivery_location": delivery_pos,
-            "priority": random.choice([1, 2, 3]),
-            "status": "pending",
-            "assigned_robot": None,
-            "created_tick": self.tick_count,
-        }
-        return self.tasks[task_id]
-
-    def generate_random_tasks(self) -> List[Dict[str, Any]]:
-        generated = []
-        for _ in range(self.num_tasks):
-            task = self.create_task_manual()
-            generated.append(task)
-        return generated
-
-    def assign_tasks_auto(self) -> Dict[str, Any]:
-        """Auto-assign tasks to robots using distributed auction-based bidding.
-
-        Bid = α×Distance + β×Workload + γ×Energy Cost
-        Each robot can only have one task at a time for even distribution.
-        Routes are verified after assignment; infeasible assignments retry with next robot.
-        """
-        # Collect all pending tasks
-        pending_tasks = [
-            t for t in self.tasks.values() if t["status"] == "pending"
-        ]
-
-        if not pending_tasks:
-            return {"assigned": 0, "details": []}
-
-        bid_results: List[Dict[str, Any]] = []
-
-        # Track which robots already have tasks assigned
-        robot_has_task: Set[int] = set()
-        for rid, robot in self.robots.items():
-            if robot.assigned_task_id and robot.assigned_task_id in self.tasks:
-                robot_has_task.add(rid)
-
-        # Track which tasks have been successfully assigned
-        assigned_task_ids: Set[int] = set()
-
-        # Process each pending task, trying each robot in bid order
-        for task in pending_tasks:
-            if task["task_id"] in assigned_task_ids:
-                continue
-
-            pickup = task["pickup_location"]
-
-            # Find the best robot for this task using bidding
-            # Collect all robots with their bids and route feasibility
-            robot_bids: List[Tuple[float, int, bool]] = []  # (bid, robot_id, route_feasible)
-
-            for robot_id, robot in self.robots.items():
-                # Skip robots that already have a task (for even distribution)
-                if robot_id in robot_has_task:
-                    continue
-
-                distance = manhattan_distance(robot.position, pickup)
-                workload = len([
-                    t for t in self.tasks.values()
-                    if t.get("assigned_robot") == robot_id
-                    and t["status"] in ("pending", "available_for_bidding", "moving_to_pickup")
-                ])
-                energy_cost = distance * 0.1
-                if robot.battery <= 0:
-                    energy_cost = float("inf")
-
-                alpha = 1.0
-                beta = 0.5
-                gamma = 0.3
-                bid = alpha * distance + beta * workload + gamma * energy_cost
-
-                # Check route feasibility
-                route = a_star_search(
-                    robot.position,
-                    pickup,
-                    self.warehouse,
-                    self.width,
-                    self.height,
-                )
-                route_feasible = route is not None and len(route) > 1
-
-                robot_bids.append((bid, robot_id, route_feasible))
-
-            # Sort by bid (lower is better), feasible routes first
-            robot_bids.sort(key=lambda x: (not x[2], x[0]))  # feasible first, then by bid
-
-            # Try each robot in order until we find one that works
-            assigned = False
-            for bid, robot_id, route_feasible in robot_bids:
-                if robot_id in robot_has_task:
-                    continue
-
-                robot = self.robots[robot_id]
-                robot.assigned_task_id = task["task_id"]
-                task["status"] = "available_for_bidding"
-                task["assigned_robot"] = robot_id
-                robot_has_task.add(robot_id)
-                assigned_task_ids.add(task["task_id"])
-
-                # Plan route using A*
-                route = a_star_search(
-                    robot.position,
-                    task["pickup_location"],
-                    self.warehouse,
-                    self.width,
-                    self.height,
-                )
-
-                if route and len(route) > 1:
-                    # Route found - set robot in motion
-                    robot.planned_route = route[1:]
-                    robot.destination = route[-1]
-                    robot.status = RobotStatus.MOVING
-
-                    bid_results.append({
-                        "task_id": task["task_id"],
-                        "robot_id": robot_id,
-                        "bid": round(bid, 4),
-                        "distance": distance,
-                        "route_length": len(robot.planned_route),
-                    })
-                    self.metrics["messages_sent"] = self.metrics.get("messages_sent", 0) + 1
-                    assigned = True
-                    break
-                else:
-                    # Route not feasible - reset and try next robot
-                    robot.status = RobotStatus.IDLE
-                    robot.assigned_task_id = None
-                    robot_has_task.discard(robot_id)
-
-            if not assigned:
-                # No robot could handle this task - skip and retry later
-                # Put task back by not adding to assigned_task_ids
-                # and not clearing robot_has_task for robots we tried
-                # Since we reset robots above, they'll be available next time
-                pass
-
-        return {"assigned": len(bid_results), "details": bid_results}
-
-    def _was_route_feasible(self, robot_id: int, pickup: Tuple[int, int]) -> bool:
-        """Check if the robot's current planned route was feasible to the pickup location.
-
-        Returns True if the robot already has a route planned to this or a nearby pickup.
-        """
-        robot = self.robots.get(robot_id)
-        if robot is None or not robot.planned_route:
-            return False
-
-        # Check if the planned route starts moving toward the pickup
-        # The first element of planned_route should be a step toward the pickup
-        next_pos = robot.planned_route[0]
-        if next_pos == pickup:
-            return True
-
-        # Simple check: is the next position closer to the pickup than the robot's current position?
-        robot_pos = robot.position
-        original_dist = abs(robot_pos[0] - pickup[0]) + abs(robot_pos[1] - pickup[1])
-        next_dist = abs(next_pos[0] - pickup[0]) + abs(next_pos[1] - pickup[1])
-        return next_dist < original_dist
+    def step_once(self):
+        was_running, was_paused = self.running, self.paused
+        self.running = True
+        self.paused = False
+        self.tick()
+        self.running = was_running
+        self.paused = was_paused
 
     def tick(self):
         if self.paused or not self.running:
@@ -559,402 +1010,837 @@ class SimulationEngine:
         self.tick_count += 1
         self.metrics["ticks_performed"] = self.tick_count
 
-        # Apply network conditions
-        self._apply_network_conditions()
+        # 1. Deliver queued P2P messages & broadcast current positions
+        self._deliver_p2p_messages()
+        self._broadcast_positions()
 
-        # Process all robots
-        robots_to_process = list(self.robots.values())
-        for robot in robots_to_process:
-            self._process_robot_tick(robot)
+        # 2. Auto-assign any pending tasks to idle AMRs via decentralized auction
+        if any(t["status"] == "pending" for t in self.tasks.values()):
+            self.assign_tasks_auto()
 
-        # Detect and resolve deadlocks
-        self._detect_and_resolve_deadlocks()
+        # 3. Battery & charging updates + verify routes against dynamic obstacles
+        self._update_batteries_and_routes()
 
-        # Update metrics
+        # 4. Determine intended move for each moving robot & resolve conflicts
+        self._resolve_and_execute_moves()
+
+        # 5. Handle arrivals (pickup, delivery, charging)
+        self._handle_arrivals()
+
+        # 5b. Idle robots vacate active pickup/delivery stations so bays stay clear
+        self._vacate_stations()
+
+        # 6. Deadlock detection & recovery
+        if self.deadlock_detection_enabled:
+            self._detect_and_resolve_deadlocks()
+
+        # 7. Update metrics & history
         self._update_metrics()
+        self._record_history_point()
 
-    def _apply_network_conditions(self):
-        self._latency_tick_counter += 1
-        self._packet_loss_counter += 1
-        if self._latency_tick_counter % 10 == 0 and self.communication_latency > 0:
-            pass
-        if self._packet_loss_counter % 20 == 0 and self.packet_loss > 0:
-            pass
-
-    def _process_robot_tick(self, robot: Robot):
-        """Process one tick for a single robot."""
-        # Battery management
-        if robot.status == RobotStatus.MOVING:
-            robot.battery = max(0, robot.battery - 1.0)
-            robot.waiting_time = 0
-
-            if robot.planned_route:
-                next_pos = robot.planned_route[0]
-
-                if next_pos in self.warehouse and self.warehouse[next_pos].is_traversable():
-                    # Check for collisions
-                    collision = False
-                    for other_id, other in self.robots.items():
-                        if other_id != robot.robot_id and other.status == RobotStatus.MOVING:
-                            if other.position == next_pos:
-                                collision = True
-                                break
-
-                    if not collision:
-                        # Move robot
-                        robot.position = next_pos
-                        robot.planned_route = robot.planned_route[1:]
-                        robot.distance_traveled += 1
-                        self.metrics["total_distance_traveled"] += 1
-
-                        # Check pickup station
-                        if (
-                            self.warehouse.get(robot.position)
-                            and self.warehouse[robot.position].is_station()
-                        ):
-                            robot.status = RobotStatus.AT_PICKUP
-                            robot.planned_route = []
-                        elif len(robot.planned_route) == 0:
-                            # Reached end of route - check if at destination
-                            if robot.destination and robot.position == robot.destination:
-                                robot.status = RobotStatus.AT_DELIVERY
-                                # Task completed
-                                if robot.assigned_task_id and robot.assigned_task_id in self.tasks:
-                                    task = self.tasks[robot.assigned_task_id]
-                                    task["status"] = "completed"
-                                    task["assigned_robot"] = None
-                                    robot.assigned_task_id = None
-                                    robot.deliveries_completed += 1
-                                    robot.battery = 100.0  # Full battery after delivery
-                                    robot.status = RobotStatus.IDLE
-                                    robot.planned_route = []
-                                    robot.destination = None
-                                    self.metrics["tasks_completed"] += 1
-                    else:
-                        # Collision detected - wait with timeout to prevent indefinite blocking
-                        robot.waiting_time += 1
-                        robot.status = RobotStatus.WAITING
-                        # If waiting too long, revert to IDLE and re-plan
-                        if robot.waiting_time > 30:
-                            robot.status = RobotStatus.IDLE
-                            robot.waiting_time = 0
-                            robot.planned_route = []
-                            robot.destination = None
-                else:
-                    # Cell is not traversable - reroute
-                    robot.status = RobotStatus.WAITING
-            elif robot.status == RobotStatus.AT_PICKUP:
-                # At pickup station - task is now carrying
-                if robot.assigned_task_id and robot.assigned_task_id in self.tasks:
-                    task = self.tasks[robot.assigned_task_id]
-                    task["status"] = "carrying"
-                    robot.status = RobotStatus.CARRYING
-                    # Plan route to delivery
-                    route = a_star_search(
-                        robot.position,
-                        task["delivery_location"],
-                        self.warehouse,
-                        self.width,
-                        self.height,
-                    )
-                    if route and len(route) > 1:
-                        robot.planned_route = route[1:]
-                        robot.destination = route[-1]
-                        robot.status = RobotStatus.MOVING
-                    else:
-                        robot.status = RobotStatus.WAITING
-                else:
+    def _update_batteries_and_routes(self):
+        for robot in self.robots.values():
+            if robot.status == RobotStatus.CHARGING and robot.position in self.charging_stations:
+                robot.battery = min(robot.max_battery, robot.battery + self.battery_charge_rate * 1.5)
+                if robot.battery >= 95.0:
                     robot.status = RobotStatus.IDLE
-            elif robot.status == RobotStatus.CARRYING:
-                # Already handled in MOVING case via route following
-                pass
-            elif robot.status == RobotStatus.AT_DELIVERY:
-                # Delivery completed - handled in MOVING case
-                pass
-            elif robot.status == RobotStatus.IDLE:
-                # Idle robot - try to pick up a new task
-                self._assign_new_task_to_robot(robot)
-            elif robot.status == RobotStatus.CHARGING:
-                robot.battery = min(robot.max_battery, robot.battery + 0.5)
-                if robot.battery >= 90.0:
-                    robot.status = RobotStatus.IDLE
-            elif robot.status in (RobotStatus.NEGOTIATING, RobotStatus.WAITING):
-                robot.waiting_time += 1
-                if robot.waiting_time > 20:  # Timeout after too long
-                    robot.status = RobotStatus.IDLE
-                    robot.waiting_time = 0
-
-    def _assign_new_task_to_robot(self, robot: Robot):
-        """Try to assign a new task to an idle robot."""
-        # Find a pending task
-        for task_id, task in self.tasks.items():
-            if task["status"] == "pending":
-                # Check if robot is close enough to pickup
-                pickup = task["pickup_location"]
-                distance = manhattan_distance(robot.position, pickup)
-
-                if distance <= 3:  # Robot is close to pickup
-                    # Plan route to pickup first
-                    route = a_star_search(
-                        robot.position,
-                        task["pickup_location"],
-                        self.warehouse,
-                        self.width,
-                        self.height,
-                    )
-                    if route and len(route) > 1:
-                        # Assign task only if valid route exists
-                        robot.assigned_task_id = task["task_id"]
-                        task["status"] = "available_for_bidding"
-                        task["assigned_robot"] = robot.robot_id
-                        robot.planned_route = route[1:]
-                        robot.destination = route[-1]
-                        robot.status = RobotStatus.MOVING
-                    else:
-                        # No valid route - robot stays idle, try next pending task
-                        pass
-                    # No break - continue trying other pending tasks
-
-    # ── Deadlock Detection ────────────────────────────────────────────────
-
-    def _detect_and_resolve_deadlocks(self):
-        """Detect deadlocks using wait-for graph and resolve them.
-
-        A deadlock occurs when robots are circularly waiting for each other's
-        cells (e.g., in narrow corridors).
-        """
-        # Build wait-for graph: robot A waits for robot B if A's next planned
-        # position is occupied by B and B is also moving
-        wait_for: Dict[int, int] = {}  # robot_id -> robot_id it waits for
-
-        for robot_id, robot in self.robots.items():
-            if robot.status != RobotStatus.MOVING or not robot.planned_route:
+                    robot.task_phase = None
+                    robot.destination = None
                 continue
 
-            next_pos = robot.planned_route[0] if robot.planned_route else robot.position
+            if robot.status in (RobotStatus.MOVING, RobotStatus.CARRYING):
+                robot.battery = max(5.0, robot.battery - self.battery_depletion_rate * 0.25)
+            elif robot.status in (RobotStatus.WAITING, RobotStatus.NEGOTIATING):
+                robot.battery = max(5.0, robot.battery - self.battery_depletion_rate * 0.05)
 
-            # Check if next position is occupied by another moving robot
-            for other_id, other in self.robots.items():
-                if other_id == robot_id or other.status != RobotStatus.MOVING:
+            # Low battery check when idle
+            if robot.battery < 20.0 and robot.status == RobotStatus.IDLE and self.charging_stations:
+                self._emit_message(
+                    MessageType.BATTERY_WARNING,
+                    robot.robot_id,
+                    {"robot_id": robot.robot_id, "battery": round(robot.battery, 1)},
+                )
+                occupied = {r.position for rid, r in self.robots.items() if rid != robot.robot_id}
+                avail_chargers = [c for c in self.charging_stations if c not in occupied] or self.charging_stations
+                target = min(avail_chargers, key=lambda c: manhattan_distance(robot.position, c))
+                route = self._plan_route(robot, target)
+                if route and len(route) > 1:
+                    robot.destination = target
+                    robot.task_phase = "to_charge"
+                    robot.planned_route = route[1:]
+                    robot.status = RobotStatus.MOVING
+
+            # Verify current route is still traversable
+            if robot.planned_route:
+                if any(not _in_bounds_and_free(c, self.warehouse, self.width, self.height) for c in robot.planned_route):
+                    self.metrics["reroutes_triggered"] += 1
+                    robot.reroutes_count += 1
+                    if robot.destination:
+                        new_route = self._plan_route(robot, robot.destination)
+                        if new_route and len(new_route) > 1:
+                            robot.planned_route = new_route[1:]
+                        else:
+                            self._release_robot_task(robot)
+
+            # Ensure robots with destination but empty route replan
+            if robot.destination and not robot.planned_route and robot.position != robot.destination:
+                route = self._plan_route(robot, robot.destination)
+                if route and len(route) > 1:
+                    robot.planned_route = route[1:]
+                    robot.status = RobotStatus.CARRYING if robot.task_phase == "to_delivery" else RobotStatus.MOVING
+
+    def _find_sidestep_cell(
+        self,
+        robot: Robot,
+        forbidden: Set[Tuple[int, int]],
+    ) -> Optional[Tuple[int, int]]:
+        """Find an adjacent free cell to yield in a narrow corridor or intersection."""
+        cx, cy = robot.position
+        candidates = []
+        for nx, ny in ((cx + 1, cy), (cx - 1, cy), (cx, cy + 1), (cx, cy - 1)):
+            pos = (nx, ny)
+            if pos in forbidden:
+                continue
+            if not _in_bounds_and_free(pos, self.warehouse, self.width, self.height):
+                continue
+            # Prefer cells perpendicular to blocking direction or closer to destination
+            dist = manhattan_distance(pos, robot.destination) if robot.destination else 0
+            candidates.append((dist, pos))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: item[0])
+        return candidates[0][1]
+
+    def _resolve_and_execute_moves(self):
+        # Centralized latency stall simulation
+        if self.active_strategy == "centralized" and (self.communication_latency > 0 or self.packet_loss > 0):
+            stall_prob = min(0.75, self.communication_latency / 800.0 + self.packet_loss / 150.0)
+            for robot in self.robots.values():
+                if robot.planned_route and random.random() < stall_prob:
+                    robot.stall_ticks = max(robot.stall_ticks, 1)
+
+        desired: Dict[str, Tuple[int, int]] = {}
+        current_pos: Dict[str, Tuple[int, int]] = {
+            rid: r.position for rid, r in self.robots.items()
+        }
+
+        for rid, robot in self.robots.items():
+            if robot.stall_ticks > 0:
+                robot.stall_ticks -= 1
+                desired[rid] = robot.position
+                robot.status = RobotStatus.WAITING
+                robot.waiting_time += 1
+                robot.total_waiting_ticks += 1
+                self.metrics["robot_waiting_time"] += 1
+                continue
+
+            if robot.planned_route and robot.status in (
+                RobotStatus.MOVING,
+                RobotStatus.CARRYING,
+                RobotStatus.WAITING,
+                RobotStatus.NEGOTIATING,
+            ):
+                next_cell = robot.planned_route[0]
+                if not _in_bounds_and_free(next_cell, self.warehouse, self.width, self.height):
+                    desired[rid] = robot.position
                     continue
-                if other.position == next_pos:
-                    # Check if other is also waiting
-                    if other_id not in wait_for:
-                        wait_for[robot_id] = other_id
+
+                # Stop-and-wait strategy: halt whenever next cell is occupied OR another active robot is within safety buffer
+                if self.active_strategy == "stop_and_wait":
+                    blocked_by_peer = any(
+                        other_rid != rid
+                        and (
+                            other_pos == next_cell
+                            or (
+                                manhattan_distance(other_pos, next_cell) <= 2
+                                and self.robots[other_rid].status in (RobotStatus.MOVING, RobotStatus.CARRYING)
+                                and self._effective_priority(self.robots[other_rid]) > self._effective_priority(robot)
+                            )
+                        )
+                        for other_rid, other_pos in current_pos.items()
+                    )
+                    if blocked_by_peer:
+                        desired[rid] = robot.position
+                        robot.status = RobotStatus.WAITING
+                        robot.waiting_time += 1
+                        robot.total_waiting_ticks += 1
+                        self.metrics["robot_waiting_time"] += 1
+                        robot.stall_ticks = 2  # Traditional stop-and-wait deceleration/restart lag
+                        continue
+
+                desired[rid] = next_cell
+            else:
+                desired[rid] = robot.position
+
+        # Iterative conflict resolution ensuring 0 vertex & 0 edge-swap collisions
+        self.wait_for_graph = {}
+        ordered_rids = sorted(
+            self.robots.keys(),
+            key=lambda rid: self._effective_priority(self.robots[rid]),
+            reverse=True,
+        )
+
+        # Pass 1: resolve same-target claims and head-on swaps by priority
+        approved: Dict[str, Tuple[int, int]] = dict(current_pos)
+        claimed_targets: Dict[Tuple[int, int], str] = {}
+
+        for rid in ordered_rids:
+            robot = self.robots[rid]
+            target = desired[rid]
+            if target == robot.position:
+                claimed_targets[robot.position] = rid
+                continue
+
+            # Check if a higher priority robot already claimed this cell
+            if target in claimed_targets:
+                blocker_rid = claimed_targets[target]
+                self._record_conflict(robot, self.robots[blocker_rid], target)
+                # In decentralized mode, try sidestep or space-time reroute immediately
+                if self.active_strategy == "decentralized":
+                    sidestep = self._attempt_decentralized_reroute(robot, set(claimed_targets.keys()) | set(current_pos.values()))
+                    if sidestep and sidestep not in claimed_targets:
+                        approved[rid] = sidestep
+                        claimed_targets[sidestep] = rid
+                        continue
+                approved[rid] = robot.position
+                claimed_targets[robot.position] = rid
+                self.wait_for_graph.setdefault(rid, []).append(blocker_rid)
+                continue
+
+            # Check head-on swap with another robot that already got approved
+            swap_blocker = None
+            for other_rid, other_target in approved.items():
+                if other_rid == rid:
+                    continue
+                if other_target == robot.position and current_pos[other_rid] == target:
+                    swap_blocker = other_rid
                     break
 
-        # Check for cycles in wait-for graph
-        # Simple cycle detection: follow the chain from each robot
-        visited: Set[int] = set()
-        for start_id in wait_for:
-            if start_id in visited:
+            if swap_blocker is not None:
+                self._record_conflict(robot, self.robots[swap_blocker], target)
+                if self.active_strategy == "decentralized":
+                    sidestep = self._attempt_decentralized_reroute(robot, set(claimed_targets.keys()) | set(current_pos.values()))
+                    if sidestep and sidestep not in claimed_targets:
+                        approved[rid] = sidestep
+                        claimed_targets[sidestep] = rid
+                        continue
+                approved[rid] = robot.position
+                claimed_targets[robot.position] = rid
+                self.wait_for_graph.setdefault(rid, []).append(swap_blocker)
                 continue
 
-            path: List[int] = []
-            current = start_id
-            while current in wait_for and current not in path:
-                path.append(current)
-                visited.add(current)
-                current = wait_for[current]
+            # Check if target is currently occupied by a stationary/unmoved robot
+            occupant_rid = next(
+                (orid for orid, opos in current_pos.items() if orid != rid and opos == target),
+                None,
+            )
+            if occupant_rid is not None and approved.get(occupant_rid) == target:
+                # Occupant didn't move out of target (either lower prio stationary or already claimed staying)
+                self._record_conflict(robot, self.robots[occupant_rid], target)
+                if self.active_strategy == "decentralized":
+                    sidestep = self._attempt_decentralized_reroute(robot, set(claimed_targets.keys()) | set(current_pos.values()))
+                    if sidestep and sidestep not in claimed_targets:
+                        approved[rid] = sidestep
+                        claimed_targets[sidestep] = rid
+                        continue
+                approved[rid] = robot.position
+                claimed_targets[robot.position] = rid
+                self.wait_for_graph.setdefault(rid, []).append(occupant_rid)
+                continue
 
-            # If we found a cycle back to a node in our path
-            if current in path:
-                cycle_start = path.index(current)
-                cycle = path[cycle_start:] + [current]
+            approved[rid] = target
+            claimed_targets[target] = rid
 
-                # Deadlock detected - resolve it
-                self.metrics["deadlocks_detected"] += 1
+        # Safety pass: enforce invariant that no two approved positions collide
+        seen_positions: Set[Tuple[int, int]] = set()
+        for rid in ordered_rids:
+            pos = approved[rid]
+            if pos in seen_positions and pos != current_pos[rid]:
+                approved[rid] = current_pos[rid]
+            seen_positions.add(approved[rid])
 
-                # Resolution: randomly reroute one robot in the cycle
-                if cycle and cycle[0] in self.robots:
-                    robot_to_reroute = self.robots[cycle[0]]
-                    robot_to_reroute.status = RobotStatus.WAITING
-                    robot_to_reroute.waiting_time = 0
-                    robot_to_reroute.planned_route = []
-                    robot_to_reroute.destination = None
+        # Execute final approved moves
+        for rid, robot in self.robots.items():
+            new_pos = approved[rid]
+            if new_pos != robot.position:
+                robot.position = new_pos
+                robot.distance_traveled += 1.0
+                self.metrics["total_distance_traveled"] += 1.0
+                robot.waiting_time = 0
+                if robot.planned_route and robot.planned_route[0] == new_pos:
+                    robot.planned_route = robot.planned_route[1:]
+                elif robot.destination:
+                    # Sidestepped: replan from new position
+                    new_route = self._plan_route(robot, robot.destination)
+                    robot.planned_route = new_route[1:] if new_route and len(new_route) > 1 else []
+                robot.status = (
+                    RobotStatus.CARRYING
+                    if robot.task_phase == "to_delivery"
+                    else RobotStatus.MOVING
+                )
+            elif robot.planned_route:
+                if robot.planned_route[0] == robot.position:
+                    robot.planned_route = robot.planned_route[1:]
+                robot.waiting_time += 1
+                robot.total_waiting_ticks += 1
+                self.metrics["robot_waiting_time"] += 1
+                robot.status = RobotStatus.WAITING
 
-                # Mark other robots as free to move
-                for cid in cycle[1:]:
-                    if cid in self.robots:
-                        self.robots[cid].status = RobotStatus.MOVING
+        # Check invariant (should always be 0 collisions)
+        final_positions = [r.position for r in self.robots.values()]
+        if len(final_positions) != len(set(final_positions)):
+            self.metrics["collisions_occurred"] += len(final_positions) - len(set(final_positions))
 
-    # ── Metrics Update ─────────────────────────────────────────────────────
+    def _record_conflict(self, yielding: Robot, winner: Robot, cell: Tuple[int, int]):
+        self.metrics["conflicts_avoided"] += 1
+        self._emit_message(
+            MessageType.PRIORITY_NEGOTIATION,
+            yielding.robot_id,
+            {
+                "yielding_robot": yielding.robot_id,
+                "winning_robot": winner.robot_id,
+                "cell": list(cell),
+            },
+        )
+        self._emit_message(
+            MessageType.CONFLICT_ALERT,
+            winner.robot_id,
+            {
+                "robot_id": winner.robot_id,
+                "conflicting_robot": yielding.robot_id,
+                "cell": list(cell),
+            },
+        )
+
+    def _attempt_decentralized_reroute(
+        self,
+        robot: Robot,
+        occupied_now: Set[Tuple[int, int]],
+    ) -> Optional[Tuple[int, int]]:
+        """In decentralized mode, try Space-Time A* around peers or sidestep into free cell."""
+        if robot.destination:
+            # Temporarily inject occupied_now at t=1 into neighbor_table view
+            v_res, e_res, stat = self._build_peer_reservations(robot)
+            for occ in occupied_now:
+                if occ != robot.position:
+                    v_res[1].add(occ)
+            alt = space_time_astar(
+                robot.position,
+                robot.destination,
+                self.warehouse,
+                self.width,
+                self.height,
+                v_res,
+                e_res,
+                stationary_obstacles=stat | occupied_now,
+            )
+            if alt and len(alt) > 1 and alt[1] != robot.position and alt[1] not in occupied_now:
+                robot.planned_route = alt[1:]
+                return alt[1]
+        # Avoid stepping back to a previous cell if another option exists; only sidestep if not oscillating
+        return self._find_sidestep_cell(robot, occupied_now)
+
+    def _handle_arrivals(self):
+        for robot in self.robots.values():
+            if not robot.destination or robot.position != robot.destination:
+                continue
+
+            if robot.task_phase == "to_charge":
+                robot.status = RobotStatus.CHARGING
+                robot.planned_route = []
+                continue
+
+            task = self.tasks.get(robot.assigned_task_id or "")
+            if not task:
+                robot.status = RobotStatus.IDLE
+                robot.destination = None
+                robot.task_phase = None
+                robot.planned_route = []
+                continue
+
+            if robot.task_phase == "to_pickup":
+                task["status"] = "carrying"
+                robot.task_phase = "to_delivery"
+                robot.destination = task["delivery_location"]
+                route = self._plan_route(robot, robot.destination)
+                if route and len(route) > 1:
+                    robot.planned_route = route[1:]
+                    robot.status = RobotStatus.CARRYING
+                else:
+                    robot.planned_route = []
+                    robot.status = RobotStatus.WAITING
+
+            elif robot.task_phase == "to_delivery":
+                task["status"] = "completed"
+                task["assigned_robot"] = None
+                task["completed_tick"] = self.tick_count
+                robot.assigned_task_id = None
+                robot.task_phase = None
+                robot.destination = None
+                robot.planned_route = []
+                robot.deliveries_completed += 1
+                robot.status = RobotStatus.IDLE
+                self.metrics["tasks_completed"] += 1
+
+    def _vacate_stations(self):
+        """Ensure IDLE robots do not park on active Pickup or Packing stations."""
+        occupied = {r.position for r in self.robots.values()}
+        for robot in self.robots.values():
+            if robot.status != RobotStatus.IDLE or robot.planned_route:
+                continue
+            cell = self.warehouse.get(robot.position)
+            if cell and cell.cell_type in (CellType.PICKUP, CellType.PACKING):
+                cx, cy = robot.position
+                # Prefer moving to an open non-station traversable cell (e.g. corridor y=height-2 or y=1)
+                candidates = []
+                for nx, ny in ((cx, cy + 1), (cx, cy - 1), (cx + 1, cy), (cx - 1, cy)):
+                    pos = (nx, ny)
+                    if pos in occupied:
+                        continue
+                    nc = self.warehouse.get(pos)
+                    if nc and nc.is_traversable() and nc.cell_type not in (CellType.PICKUP, CellType.PACKING):
+                        candidates.append(pos)
+                if candidates:
+                    robot.planned_route = [candidates[0]]
+                    robot.destination = candidates[0]
+                    robot.status = RobotStatus.MOVING
+                    occupied.add(candidates[0])
+
+    # ── Deadlock Detection & Recovery ─────────────────────────────────────
+
+    def _detect_and_resolve_deadlocks(self):
+        # 1. Detect wait-for cycles
+        visited: Set[str] = set()
+        cycles: List[List[str]] = []
+
+        for start_rid in self.wait_for_graph:
+            if start_rid in visited:
+                continue
+            path: List[str] = []
+            cur: Optional[str] = start_rid
+            while cur and cur in self.wait_for_graph and cur not in path:
+                path.append(cur)
+                visited.add(cur)
+                next_list = self.wait_for_graph.get(cur, [])
+                cur = next_list[0] if next_list else None
+            if cur and cur in path:
+                idx = path.index(cur)
+                cycles.append(path[idx:])
+
+        # 2. Also detect prolonged corridor stall (>= 4 ticks waiting in decentralized)
+        stalled = [
+            r.robot_id
+            for r in self.robots.values()
+            if r.status == RobotStatus.WAITING and r.waiting_time >= (4 if self.active_strategy == "decentralized" else 10)
+        ]
+
+        affected_groups: List[List[str]] = list(cycles)
+        if not affected_groups and len(stalled) >= 2:
+            affected_groups.append(stalled)
+
+        occupied = {r.position for r in self.robots.values()}
+        for group in affected_groups:
+            self.metrics["deadlocks_detected"] += 1
+            self._emit_message(
+                MessageType.DEADLOCK_ALERT,
+                group[0],
+                {"cycle_robots": group, "tick": self.tick_count},
+            )
+            # Pick lowest-priority robot in group to sidestep & replan
+            yielder_id = min(
+                group,
+                key=lambda rid: self._effective_priority(self.robots[rid]),
+            )
+            yielder = self.robots[yielder_id]
+            sidestep = self._find_sidestep_cell(yielder, occupied)
+            if sidestep:
+                yielder.position = sidestep
+                occupied.add(sidestep)
+                yielder.distance_traveled += 1.0
+                self.metrics["total_distance_traveled"] += 1.0
+                yielder.waiting_time = 0
+                if yielder.destination:
+                    route = self._plan_route(yielder, yielder.destination)
+                    yielder.planned_route = route[1:] if route and len(route) > 1 else []
+            else:
+                yielder.waiting_time = 0
+            self.metrics["deadlocks_recovered"] += 1
+
+    # ── Metrics & History ─────────────────────────────────────────────────
 
     def _update_metrics(self):
-        """Update simulation metrics."""
-        active = sum(1 for r in self.robots.values()
-                     if r.status in (RobotStatus.MOVING, RobotStatus.CARRYING, RobotStatus.AT_PICKUP, RobotStatus.AT_DELIVERY))
+        active = sum(
+            1
+            for r in self.robots.values()
+            if r.status in (RobotStatus.MOVING, RobotStatus.CARRYING, RobotStatus.AT_PICKUP, RobotStatus.AT_DELIVERY)
+        )
         idle = sum(1 for r in self.robots.values() if r.status == RobotStatus.IDLE)
         charging = sum(1 for r in self.robots.values() if r.status == RobotStatus.CHARGING)
+        self.metrics["active_robots"] = active
+        self.metrics["idle_robots"] = idle
+        self.metrics["charging_robots"] = charging
 
-        self.metrics.update({
-            "active_robots": active,
-            "idle_robots": idle,
-            "charging_robots": charging,
-            "tasks_completed": self.metrics.get("tasks_completed", 0),
-            "robot_waiting_time": self.metrics.get("robot_waiting_time", 0),
-        })
-
-    # ── Message Passing ───────────────────────────────────────────────────
-
-    def broadcast_message(self, message: Message):
-        """Broadcast a message from a robot with packet loss simulation.
-
-        In a real system with network latency, messages would be delivered
-        after a delay. Here we simulate with probability-based dropping.
-        """
-        # Apply packet loss
-        if random.random() < self.packet_loss:
-            # Message dropped - don't add to broadcast list
-            return
-
-        # Add timestamp adjustment for latency
-        message.timestamp = time.time() + self.communication_latency / 1000.0
-
-        self.messages.append(message)
-        self.metrics["messages_sent"] = self.metrics.get("messages_sent", 0) + 1
-
-    def broadcast_position_update(self, robot_id: int):
-        """Send a position update message for a robot."""
-        if robot_id not in self.robots:
-            return
-
-        robot = self.robots[robot_id]
-        msg = Message(
-            message_type=MessageType.POSITION_UPDATE,
-            sender_id=robot_id,
-            content={
-                "robot_id": robot.robot_id,
-                "x": robot.position[0],
-                "y": robot.position[1],
-                "battery": robot.battery,
-                "status": robot.status.name,
-            },
+    def _record_history_point(self):
+        ticks = max(1, self.tick_count)
+        completed = self.metrics.get("tasks_completed", 0)
+        throughput = round((completed / ticks) * 60.0, 2)
+        self.metrics_history.append(
+            {
+                "tick": str(self.tick_count),
+                "throughput": throughput,
+                "deadlocks": self.metrics.get("deadlocks_detected", 0),
+                "conflicts": self.metrics.get("conflicts_avoided", 0),
+                "messages": self.metrics.get("messages_sent", 0),
+            }
         )
-        self.broadcast_message(msg)
 
-    def broadcast_task_bid(self, robot_id: int, task_id: int, bid: float, distance: float,
-                          workload: float, energy_cost: float):
-        """Send a task bid message from a robot."""
-        if robot_id not in self.robots:
-            return
+    def _get_battery_distribution(self) -> List[Dict[str, Any]]:
+        buckets = {"0-20%": 0, "20-40%": 0, "40-60%": 0, "60-80%": 0, "80-100%": 0}
+        for r in self.robots.values():
+            b = r.battery
+            if b <= 20:
+                buckets["0-20%"] += 1
+            elif b <= 40:
+                buckets["20-40%"] += 1
+            elif b <= 60:
+                buckets["40-60%"] += 1
+            elif b <= 80:
+                buckets["60-80%"] += 1
+            else:
+                buckets["80-100%"] += 1
+        return [{"name": k, "value": v} for k, v in buckets.items()]
 
-        msg = Message(
-            message_type=MessageType.TASK_BID,
-            sender_id=robot_id,
-            content={
-                "robot_id": robot_id,
-                "task_id": task_id,
-                "bid_value": bid,
-                "distance": distance,
-                "workload": workload,
-                "energy_cost": energy_cost,
-            },
+    def _congestion_level(self) -> int:
+        if not self.robots:
+            return 0
+        waiting = sum(1 for r in self.robots.values() if r.status == RobotStatus.WAITING)
+        moving = sum(1 for r in self.robots.values() if r.status in (RobotStatus.MOVING, RobotStatus.CARRYING))
+        raw = waiting * 2.5 + moving * 0.6 + len(self.wait_for_graph) * 1.5
+        return min(10, int(round(raw)))
+
+    # ── Benchmark Comparison ──────────────────────────────────────────────
+
+    @staticmethod
+    def run_benchmark_suite(
+        robot_count: int = 5,
+        task_count: int = 12,
+        max_ticks: int = 400,
+        latency_ms: float = 120.0,
+        packet_loss_pct: float = 5.0,
+        seed: int = 42,
+    ) -> Dict[str, Any]:
+        """Run identical overlapping-path scenarios across all 3 strategies and compare."""
+        results: Dict[str, Dict[str, Any]] = {}
+        strategies = ["decentralized", "stop_and_wait", "centralized"]
+
+        for strat in strategies:
+            sim = SimulationEngine(
+                width=30,
+                height=20,
+                num_robots=robot_count,
+                num_tasks=task_count,
+                communication_latency=latency_ms,
+                packet_loss=packet_loss_pct,
+                seed=seed,
+            )
+            sim.set_strategy(strat)
+            # Create dense overlapping crossing tasks across central corridors
+            sim.tasks = {}
+            sim._task_seq = 0
+            rng = random.Random(seed)
+            pickups = [p for p in sim.pickup_stations if sim.warehouse[p].is_traversable()]
+            deliveries = [d for d in sim.delivery_stations if sim.warehouse[d].is_traversable()]
+            for i in range(task_count):
+                # Alternate left->right and right->left diagonal crossings to guarantee overlapping paths
+                p = pickups[i % len(pickups)] if pickups else (2, 2)
+                d = deliveries[(len(deliveries) - 1 - (i % len(deliveries)))] if deliveries else (27, 17)
+                sim._create_task_record(p, d, priority=rng.choice([1, 2, 3]))
+
+            sim.start()
+            completion_tick: Optional[int] = None
+            for _ in range(max_ticks):
+                sim.tick()
+                if sim.metrics["tasks_completed"] >= task_count:
+                    completion_tick = sim.tick_count
+                    break
+
+            ticks_taken = completion_tick if completion_tick is not None else sim.tick_count
+            completed = sim.metrics["tasks_completed"]
+            total_wait = sim.metrics["robot_waiting_time"]
+            avg_wait = round(total_wait / max(1, len(sim.robots)), 2)
+
+            results[strat] = {
+                "strategy": strat,
+                "robot_count": len(sim.robots),
+                "task_count": task_count,
+                "tasks_completed": completed,
+                "completion_ticks": ticks_taken,
+                "simulation_time_sec": round(ticks_taken / 10.0, 2),
+                "deadlocks_detected": sim.metrics["deadlocks_detected"],
+                "deadlocks_recovered": sim.metrics["deadlocks_recovered"],
+                "collisions_avoided": sim.metrics["conflicts_avoided"],
+                "collisions_occurred": sim.metrics["collisions_occurred"],
+                "total_distance": round(sim.metrics["total_distance_traveled"], 1),
+                "messages_sent": sim.metrics["messages_sent"],
+                "avg_waiting_ticks": avg_wait,
+                "throughput_per_min": round((completed / max(1, ticks_taken)) * 600.0, 2),
+            }
+
+        dec_ticks = results["decentralized"]["completion_ticks"]
+        saw_ticks = results["stop_and_wait"]["completion_ticks"]
+        speedup_vs_saw = (
+            round(((saw_ticks - dec_ticks) / saw_ticks) * 100.0, 1)
+            if saw_ticks > 0
+            else 0.0
         )
-        self.broadcast_message(msg)
 
-    # ── Public API for simulation state ────────────────────────────────────
+        cen_ticks = results["centralized"]["completion_ticks"]
+        speedup_vs_cen = (
+            round(((cen_ticks - dec_ticks) / cen_ticks) * 100.0, 1)
+            if cen_ticks > 0
+            else 0.0
+        )
+
+        return {
+            "seed": seed,
+            "robot_count": robot_count,
+            "task_count": task_count,
+            "network_conditions": {"latency_ms": latency_ms, "packet_loss_pct": packet_loss_pct},
+            "results": results,
+            "summary": {
+                "decentralized_vs_stop_and_wait_pct": speedup_vs_saw,
+                "decentralized_vs_centralized_pct": speedup_vs_cen,
+                "zero_collisions_verified": results["decentralized"]["collisions_occurred"] == 0,
+                "meets_20pct_target": speedup_vs_saw >= 20.0,
+            },
+        }
+
+    # ── Public State & Serialization ──────────────────────────────────────
+
+    def serialize_task(self, task: Dict[str, Any]) -> Dict[str, Any]:
+        px, py = task["pickup_location"]
+        dx, dy = task["delivery_location"]
+        return {
+            "task_id": task["task_id"],
+            "pickup_location": {"x": px, "y": py},
+            "delivery_location": {"x": dx, "y": dy},
+            "priority": task["priority"],
+            "status": task["status"],
+            "assigned_robot": task.get("assigned_robot"),
+            "created_tick": task.get("created_tick", 0),
+            "creation_time": task.get("creation_time"),
+        }
+
+    def list_tasks(self) -> List[Dict[str, Any]]:
+        return [self.serialize_task(t) for t in self.tasks.values()]
 
     def get_coordination_state(self) -> Dict[str, Any]:
-        """Get current coordination state for API responses."""
         return {
             "strategy": self.active_strategy,
+            "simulation_tick": self.tick_count,
             "tick_count": self.tick_count,
+            "simulation_running": self.running,
+            "simulation_paused": self.paused,
             "running": self.running,
             "paused": self.paused,
+            "speed": self.speed_multiplier,
+            "latency": self.communication_latency,
+            "packet_loss": self.packet_loss,
+            "deadlocks_detected": self.metrics["deadlocks_detected"],
+            "deadlocks_recovered": self.metrics["deadlocks_recovered"],
+            "collisions_avoided": self.metrics["conflicts_avoided"],
+            "collisions_occurred": self.metrics["collisions_occurred"],
+            "reroutes_triggered": self.metrics["reroutes_triggered"],
+            "messages_sent": self.metrics["messages_sent"],
+            "congestion_level": self._congestion_level(),
+            "wait_for_graph": self.wait_for_graph,
+            "reserved_cells": {
+                rid: [{"x": c[0], "y": c[1]} for c in cells]
+                for rid, cells in self.reserved_cells.items()
+            },
             "robots": {
                 rid: {
                     "id": r.robot_id,
-                    "position": r.position,
-                    "status": r.status.name,
+                    "robot_id": r.robot_id,
+                    "position": {"x": r.position[0], "y": r.position[1]},
+                    "destination": {"x": r.destination[0], "y": r.destination[1]} if r.destination else None,
+                    "planned_route": [{"x": p[0], "y": p[1]} for p in r.planned_route],
+                    "status": r.status.name.lower(),
                     "battery": round(r.battery, 1),
                     "assigned_task": r.assigned_task_id,
+                    "current_task_id": r.assigned_task_id,
+                    "task_phase": r.task_phase,
+                    "distance_traveled": round(r.distance_traveled, 1),
+                    "total_distance_traveled": round(r.distance_traveled, 1),
+                    "deliveries_completed": r.deliveries_completed,
+                    "waiting_time": r.total_waiting_ticks,
+                    "waiting_time_total": r.total_waiting_ticks,
+                    "neighbors_in_range": list(r.neighbor_table.keys()),
+                    "comm_radius": r.comm_radius,
+                    "reroutes_count": r.reroutes_count,
                 }
                 for rid, r in self.robots.items()
             },
             "tasks": {
-                tid: {
-                    "id": t["task_id"],
-                    "pickup": t["pickup_location"],
-                    "delivery": t["delivery_location"],
-                    "status": t["status"],
-                }
+                tid: self.serialize_task(t)
                 for tid, t in self.tasks.items()
             },
         }
 
-    def get_messages(self) -> List[Dict[str, Any]]:
-        """Get recent messages from the simulation."""
+    def get_messages(self, limit: int = 40) -> List[Dict[str, Any]]:
+        msgs = list(self.messages)[-limit:]
         return [
             {
+                "sender_id": m.sender_id,
+                "message_type": m.message_type.value,
                 "type": m.message_type.value,
-                "sender": m.sender_id,
-                "content": m.content,
                 "timestamp": m.timestamp,
+                "tick": m.tick,
+                "content": m.content,
             }
-            for m in self.messages[-20:]  # Last 20 messages
+            for m in msgs
         ]
 
     def get_metrics(self) -> Dict[str, Any]:
-        """Get current simulation metrics."""
-        base = self.metrics.copy()
-        base["robots"] = {
-            rid: {
-                "id": r.robot_id,
-                "status": r.status.name,
-                "battery": round(r.battery, 1),
-            }
-            for rid, r in self.robots.items()
+        total_robots = len(self.robots)
+        active_robots = sum(
+            1
+            for r in self.robots.values()
+            if r.status in (RobotStatus.MOVING, RobotStatus.CARRYING, RobotStatus.AT_PICKUP, RobotStatus.AT_DELIVERY)
+        )
+        idle_robots = sum(1 for r in self.robots.values() if r.status == RobotStatus.IDLE)
+        charging_robots = sum(1 for r in self.robots.values() if r.status == RobotStatus.CHARGING)
+
+        total_tasks = len(self.tasks)
+        completed_tasks = sum(1 for t in self.tasks.values() if t["status"] == "completed")
+        pending_tasks = sum(1 for t in self.tasks.values() if t["status"] == "pending")
+        active_tasks = sum(
+            1
+            for t in self.tasks.values()
+            if t["status"] in ("available_for_bidding", "assigned", "moving_to_pickup", "carrying", "delivering")
+        )
+
+        avg_wait = round(
+            sum(r.total_waiting_ticks for r in self.robots.values()) / max(1, total_robots),
+            2,
+        )
+        ticks = max(1, self.tick_count)
+        throughput = round((completed_tasks / ticks) * 600.0, 2)
+        utilization = round((active_robots / max(1, total_robots)) * 100.0, 1)
+
+        return {
+            "total_robots": total_robots,
+            "active_robots": active_robots,
+            "idle_robots": idle_robots,
+            "charging_robots": charging_robots,
+            "total_tasks": total_tasks,
+            "completed_tasks": completed_tasks,
+            "tasks_completed": completed_tasks,
+            "pending_tasks": pending_tasks,
+            "active_tasks": active_tasks,
+            "ticks_performed": self.tick_count,
+            "congestion_level": self._congestion_level(),
+            "throughput_per_min": throughput,
+            "avg_waiting_time": avg_wait,
+            "utilization_pct": utilization,
+            "battery_distribution": self._get_battery_distribution(),
+            "history": list(self.metrics_history),
+            "warehouse_size": f"{self.width}×{self.height}",
+            "robots": {
+                rid: {
+                    "id": r.robot_id,
+                    "robot_id": r.robot_id,
+                    "status": r.status.name.lower(),
+                    "battery": round(r.battery, 1),
+                    "position": {"x": r.position[0], "y": r.position[1]},
+                }
+                for rid, r in self.robots.items()
+            },
+            "metrics": {
+                **self.metrics,
+                "simulation_tick": self.tick_count,
+                "collisions_avoided": self.metrics["conflicts_avoided"],
+            },
         }
-        base["warehouse_size"] = f"{self.width}×{self.height}"
-        return base
 
     def get_status(self) -> Dict[str, Any]:
-        """Get current simulation status for API /api/status endpoint."""
-        return self.get_metrics()
+        m = self.get_metrics()
+        m.update(
+            {
+                "simulation_running": self.running,
+                "simulation_paused": self.paused,
+                "simulation_tick": self.tick_count,
+                "running": self.running,
+                "paused": self.paused,
+                "speed": self.speed_multiplier,
+                "strategy": self.active_strategy,
+                "num_robots": len(self.robots),
+                "num_tasks": len(self.tasks),
+                "latency": self.communication_latency,
+                "packet_loss": self.packet_loss,
+                "deadlock_detection": self.deadlock_detection_enabled,
+                "warehouse_width": self.width,
+                "warehouse_height": self.height,
+                "battery_depletion_rate": self.battery_depletion_rate,
+                "battery_charge_rate": self.battery_charge_rate,
+                "default_task_count": self.default_task_count,
+            }
+        )
+        return m
 
     def get_warehouse_layout(self) -> Dict[str, Any]:
-        """Get warehouse grid layout for frontend visualization."""
         layout = []
-        for r in range(self.height):
+        for y in range(self.height):
             row = []
-            for c in range(self.width):
-                cell = self.warehouse.get((r, c))
+            for x in range(self.width):
+                cell = self.warehouse.get((x, y))
                 if cell:
-                    row.append({
-                        "cell_type": cell.cell_type.name,
-                        "obstacle": cell.obstacle,
-                        "traversable": cell.is_traversable(),
-                        "is_station": cell.is_station(),
-                    })
+                    row.append(
+                        {
+                            "x": x,
+                            "y": y,
+                            "cell_type": cell.cell_type.name,
+                            "obstacle": cell.obstacle,
+                            "traversable": cell.is_traversable(),
+                            "is_station": cell.is_station(),
+                            "blocked": (x, y) in self.blocked_cells,
+                        }
+                    )
                 else:
-                    row.append({
-                        "cell_type": CellType.EMPTY.name,
-                        "obstacle": False,
-                        "traversable": True,
-                        "is_station": False,
-                    })
+                    row.append(
+                        {
+                            "x": x,
+                            "y": y,
+                            "cell_type": CellType.EMPTY.name,
+                            "obstacle": False,
+                            "traversable": True,
+                            "is_station": False,
+                            "blocked": False,
+                        }
+                    )
             layout.append(row)
         return {
             "width": self.width,
             "height": self.height,
             "layout": layout,
+            "blocked_cells": [{"x": x, "y": y} for x, y in sorted(self.blocked_cells)],
         }
 
     def export_metrics_csv(self) -> str:
-        """Export metrics as CSV string for download."""
-        lines = ["tick,tasks_completed,deadlocks,conflicts,throughput,avg_wait"]
-        completed = self.metrics.get("tasks_completed", 0)
-        deadlocks = self.metrics.get("deadlocks_detected", 0)
-        conflicts = self.metrics.get("conflicts_avoided", 0)
-        ticks = self.metrics.get("ticks_performed", 1)
-        throughput = completed / ticks if ticks > 0 else 0
-
-        # Calculate average wait time (simplified)
-        total_wait = self.metrics.get("robot_waiting_time", 0)
-        avg_wait = total_wait / len(self.robots) if self.robots else 0
-
-        lines.append(f"0,{completed},{deadlocks},{conflicts},{throughput:.4f},{avg_wait:.2f}")
+        lines = [
+            "tick,strategy,tasks_completed,deadlocks_detected,deadlocks_recovered,conflicts_avoided,collisions_occurred,reroutes_triggered,messages_sent,total_distance,avg_wait"
+        ]
+        avg_wait = round(
+            sum(r.total_waiting_ticks for r in self.robots.values()) / max(1, len(self.robots)),
+            2,
+        )
+        lines.append(
+            f"{self.tick_count},{self.active_strategy},{self.metrics['tasks_completed']},"
+            f"{self.metrics['deadlocks_detected']},{self.metrics['deadlocks_recovered']},"
+            f"{self.metrics['conflicts_avoided']},{self.metrics['collisions_occurred']},"
+            f"{self.metrics['reroutes_triggered']},{self.metrics['messages_sent']},"
+            f"{round(self.metrics['total_distance_traveled'], 1)},{avg_wait}"
+        )
         return "\n".join(lines)
 
 
@@ -964,14 +1850,16 @@ _simulation_engine: Optional[SimulationEngine] = None
 
 
 def get_engine() -> SimulationEngine:
-    """Get or create the global simulation engine instance."""
     global _simulation_engine
     if _simulation_engine is None:
         _simulation_engine = SimulationEngine()
     return _simulation_engine
 
 
+def get_simulation() -> SimulationEngine:
+    return get_engine()
+
+
 def reset_engine():
-    """Reset the global simulation engine."""
     global _simulation_engine
     _simulation_engine = SimulationEngine()

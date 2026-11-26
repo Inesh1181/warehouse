@@ -1,6 +1,5 @@
-
-import { create } from "zustand"
-import { persist, createJSONStorage } from "zustand/middleware"
+import { create } from "zustand";
+import { persist, createJSONStorage } from "zustand/middleware";
 
 const initialMetrics = {
   totalRobots: 5,
@@ -10,39 +9,45 @@ const initialMetrics = {
   totalTasks: 0,
   completedTasks: 0,
   pendingTasks: 0,
+  activeTasks: 0,
   congestionLevel: 0,
   recentEvents: 0,
-  activeTasks: 0,
   deadlocksDetected: 0,
-  deadlocksRecovered: 0
-}
+  deadlocksRecovered: 0,
+  collisionEvents: 0,
+  messagesSent: 0,
+};
 
 export const useStore = create(
   persist(
     (set, get) => ({
-      // Simulation state
       simulation: null,
-
-      // Metrics
+      coordinationState: null,
+      warehouseLayout: null,
+      recentMessages: [],
       metrics: { ...initialMetrics },
-
-      // Connection status
       connected: false,
 
-      // Simulation actions
-      setSimulation: (simulation) => {
-        set({
-          simulation,
-          metrics: {
-            ...get().metrics,
-            totalRobots: Array.isArray(simulation?.robots)
-              ? simulation.robots.length
-              : Object.keys(simulation?.robots || {}).length
-          }
-        })
-      },
+      setSimulation: (update) =>
+        set((state) => {
+          const nextSim =
+            typeof update === "function" ? update(state.simulation) : update;
+          return {
+            simulation: nextSim,
+            metrics: {
+              ...state.metrics,
+              totalRobots: Array.isArray(nextSim?.robots)
+                ? nextSim.robots.length
+                : Object.keys(nextSim?.robots || {}).length ||
+                  state.metrics.totalRobots,
+            },
+          };
+        }),
 
-      // Update metrics using an object or updater function
+      setCoordinationState: (coordinationState) => set({ coordinationState }),
+      setWarehouseLayout: (warehouseLayout) => set({ warehouseLayout }),
+      setRecentMessages: (recentMessages) => set({ recentMessages }),
+
       setMetrics: (update) =>
         set((state) => ({
           metrics:
@@ -50,57 +55,52 @@ export const useStore = create(
               ? update(state.metrics)
               : {
                   ...state.metrics,
-                  ...update
-                }
+                  ...update,
+                },
         })),
 
-      // Connection status
-      setConnected: (connected) =>
-        set({ connected }),
+      setConnected: (connected) => set({ connected }),
 
-      // Event handling
       onEvent: (event) =>
         set((state) => ({
           metrics: {
             ...state.metrics,
             recentEvents: state.metrics.recentEvents + 1,
-            ...(event?.metrics || {})
-          }
+            ...(event?.metrics || {}),
+          },
         })),
 
-      // Clear metrics without destroying the simulation instance
       resetMetrics: () =>
         set({
-          metrics: { ...initialMetrics }
+          metrics: { ...initialMetrics },
         }),
 
-      // Full store reset
       clearStore: () =>
         set({
           simulation: null,
+          coordinationState: null,
+          warehouseLayout: null,
+          recentMessages: [],
           metrics: { ...initialMetrics },
-          connected: false
+          connected: false,
         }),
 
-      // Compatibility with existing reset() calls
       reset: () =>
         set((state) => ({
           metrics: {
             ...initialMetrics,
             totalRobots: Array.isArray(state.simulation?.robots)
               ? state.simulation.robots.length
-              : Object.keys(state.simulation?.robots || {}).length
-          }
-        }))
+              : Object.keys(state.simulation?.robots || {}).length || 5,
+          },
+        })),
     }),
     {
       name: "warehouse-storage",
       storage: createJSONStorage(() => localStorage),
-
-      // Never serialize the simulation engine instance.
       partialize: (state) => ({
-        metrics: state.metrics
-      })
+        metrics: state.metrics,
+      }),
     }
   )
-)
+);

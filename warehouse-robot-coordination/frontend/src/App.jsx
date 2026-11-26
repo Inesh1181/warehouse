@@ -1,4 +1,3 @@
-
 import React, { useState, useEffect } from "react";
 import {
   BrowserRouter as Router,
@@ -9,6 +8,7 @@ import {
 } from "react-router-dom";
 
 import "./index.css";
+import { useStore } from "./hooks/useStore";
 
 import OverviewDashboard from "./pages/OverviewDashboard";
 import WarehouseSimulation from "./pages/WarehouseSimulation";
@@ -25,6 +25,7 @@ function DashboardLayout() {
   const [connectionStatus, setConnectionStatus] = useState("checking");
   const [simulationStatus, setSimulationStatus] = useState("stopped");
   const [lastTick, setLastTick] = useState(0);
+  const setConnected = useStore((state) => state.setConnected);
 
   const location = useLocation();
 
@@ -44,17 +45,16 @@ function DashboardLayout() {
         if (!mounted) return;
 
         setConnectionStatus("online");
+        setConnected(true);
 
         setSimulationStatus(
-          data.simulation_running
+          data.simulation_running && !data.simulation_paused
             ? "running"
-            : data.simulation_paused
+            : data.simulation_paused && data.simulation_tick > 0
               ? "paused"
-              : data.running
+              : data.running && !data.paused
                 ? "running"
-                : data.paused
-                  ? "paused"
-                  : "stopped"
+                : "stopped"
         );
 
         setLastTick(
@@ -64,18 +64,19 @@ function DashboardLayout() {
         if (!mounted) return;
 
         setConnectionStatus("offline");
+        setConnected(false);
       }
     };
 
     pollSimulationStatus();
 
-    const interval = setInterval(pollSimulationStatus, 2000);
+    const interval = setInterval(pollSimulationStatus, 2500);
 
     return () => {
       mounted = false;
       clearInterval(interval);
     };
-  }, []);
+  }, [setConnected]);
 
   const navigation = [
     { path: "/", label: "Overview Dashboard" },
@@ -237,46 +238,14 @@ function DashboardLayout() {
 
           <Routes>
             <Route path="/" element={<OverviewDashboard />} />
-
-            <Route
-              path="/warehouse-simulation"
-              element={<WarehouseSimulation />}
-            />
-
-            <Route
-              path="/robot-fleet"
-              element={<RobotFleet />}
-            />
-
-            <Route
-              path="/task-management"
-              element={<TaskManagement />}
-            />
-
-            <Route
-              path="/coordination-engine"
-              element={<CoordinationEngine />}
-            />
-
-            <Route
-              path="/performance-analytics"
-              element={<PerformanceAnalytics />}
-            />
-
-            <Route
-              path="/experiment-history"
-              element={<ExperimentHistory />}
-            />
-
-            <Route
-              path="/system-settings"
-              element={<SystemSettings />}
-            />
-
-            <Route
-              path="/about"
-              element={<AboutProject />}
-            />
+            <Route path="/warehouse-simulation" element={<WarehouseSimulation />} />
+            <Route path="/robot-fleet" element={<RobotFleet />} />
+            <Route path="/task-management" element={<TaskManagement />} />
+            <Route path="/coordination-engine" element={<CoordinationEngine />} />
+            <Route path="/performance-analytics" element={<PerformanceAnalytics />} />
+            <Route path="/experiment-history" element={<ExperimentHistory />} />
+            <Route path="/system-settings" element={<SystemSettings />} />
+            <Route path="/about" element={<AboutProject />} />
 
             <Route
               path="*"
