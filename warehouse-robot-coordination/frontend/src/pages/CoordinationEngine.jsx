@@ -141,6 +141,7 @@ const CoordinationEngine = () => {
           <span className="text-sm text-muted">
             Compare: {selectedStrategy}
           </span>
+          <AntdTag color="green">Dataset: Real WMS Orders (df_lines.csv)</AntdTag>
         </div>
 
         {/* Comparison Parameters */}

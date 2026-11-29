@@ -13,12 +13,16 @@ Implements:
 - Deterministic strategy benchmarking (Decentralised vs Stop-and-Wait vs Centralised).
 """
 
+import ast
+import csv
 import heapq
+import os
 import random
 import time
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from enum import Enum, auto
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 
@@ -293,8 +297,11 @@ def space_time_astar(
                 f_val = tentative_g + manhattan_distance(npos, goal)
                 heapq.heappush(open_heap, (f_val, tentative_g, nx, ny, nt))
 
-    # Fallback to spatial A* if space-time search hits cap
-    return a_star_search(start, goal, warehouse, width, height, avoid_cells=avoid_tail)
+    # Fallback to spatial A* if space-time search hits cap or stationary obstacles boxed goal
+    res = a_star_search(start, goal, warehouse, width, height, avoid_cells=avoid_tail)
+    if res is not None:
+        return res
+    return a_star_search(start, goal, warehouse, width, height)
 
 
 # ─── Simulation Engine ────────────────────────────────────────────────────
@@ -340,6 +347,8 @@ class SimulationEngine:
         self.robots: Dict[str, Robot] = {}
         self._initialize_robots()
 
+        self.data_source: str = "real_wms_orders"
+        self.dataset_offset: int = 0
         self.tasks: Dict[str, Dict[str, Any]] = {}
         self._task_seq: int = 0
         self._initialize_tasks(self.default_task_count)
@@ -587,9 +596,27 @@ class SimulationEngine:
         trav = self._traversable_positions()
         return random.choice(trav) if trav else (1, 1)
 
+    @staticmethod
+    def _find_real_dataset_dir() -> Optional[Path]:
+        base = Path(__file__).resolve()
+        candidates = [
+            base.parents[2] / "experiments" / "real_dataset",
+            base.parents[2] / "warehouse-robot-coordination" / "experiments" / "real_dataset",
+        ]
+        for c in candidates:
+            if (c / "df_lines.csv").exists():
+                return c
+        return None
+
     def _initialize_tasks(self, count: int):
         self.tasks = {}
         self._task_seq = 0
+        if self.data_source == "movingai_mapf" and self._load_movingai_tasks(count, self.dataset_offset):
+            return
+        if self.data_source == "real_wms_orders" and self._load_real_wms_tasks(count, self.dataset_offset):
+            return
+
+        # Fallback if dataset files are not present or synthetic explicitly requested
         rng = random.Random(self.seed)
         pickups = [p for p in self.pickup_stations if self.warehouse[p].is_traversable()]
         deliveries = [d for d in self.delivery_stations if self.warehouse[d].is_traversable()]
@@ -600,16 +627,207 @@ class SimulationEngine:
             d_loc = rng.choice(deliveries) if deliveries else rng.choice(trav)
             if d_loc == p_loc and len(trav) > 1:
                 d_loc = next((c for c in trav if c != p_loc), d_loc)
-            self._create_task_record(p_loc, d_loc, priority=rng.choice([1, 2, 3]))
+            self._create_task_record(p_loc, d_loc, priority=rng.choice([1, 2, 3]), metadata={"data_source": "synthetic"})
+
+    def _load_real_wms_tasks(self, count: int, offset: int = 0, append: bool = False) -> bool:
+        ds_dir = self._find_real_dataset_dir()
+        if not ds_dir:
+            return False
+        csv_path = ds_dir / "df_lines.csv"
+        if not csv_path.exists():
+            return False
+
+        rows: List[Dict[str, str]] = []
+        with open(csv_path, "r", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                rows.append(row)
+        if not rows:
+            return False
+
+        if not append:
+            self.tasks = {}
+            self._task_seq = 0
+
+        deliveries = [d for d in self.delivery_stations if self.warehouse[d].is_traversable()]
+        total = len(rows)
+        for i in range(count):
+            row = rows[(offset + i) % total]
+            try:
+                cx, cy = ast.literal_eval(row["Coord"])
+            except Exception:
+                cx, cy = 30.0, 14.0
+            gx = 2 + int(round(((float(cx) - 15.25) / 36.75) * max(1, self.width - 5)))
+            gy = 2 + int(round(((float(cy) - 6.0) / 16.5) * max(1, self.height - 6)))
+            pickup = self._nearest_traversable((max(1, min(self.width - 2, gx)), max(1, min(self.height - 2, gy))))
+
+            if deliveries:
+                # Assign cross-warehouse packing dock so picked orders traverse central corridors
+                idx = len(deliveries) - 1 - min(len(deliveries) - 1, (pickup[0] * len(deliveries)) // max(1, self.width))
+                delivery = deliveries[idx]
+            else:
+                delivery = self._nearest_traversable((self.width - 2, self.height - 3))
+            if delivery == pickup and deliveries:
+                delivery = deliveries[(idx + 1) % len(deliveries)]
+
+            pcs = int(float(row.get("PCS") or 1))
+            prio = 3 if pcs >= 3 else (2 if pcs == 2 or (i % 3 == 0) else 1)
+            self._create_task_record(
+                pickup,
+                delivery,
+                priority=prio,
+                metadata={
+                    "data_source": "real_wms_orders",
+                    "order_number": row.get("OrderNumber", ""),
+                    "sku": row.get("SKU", ""),
+                    "pcs": pcs,
+                    "location_code": row.get("Location", ""),
+                    "alley_cell": row.get("AlleyCell", ""),
+                    "order_date": row.get("DATE", ""),
+                    "source_coord": [cx, cy],
+                },
+            )
+        return True
+
+    def _load_movingai_tasks(self, count: int, offset: int = 0, append: bool = False) -> bool:
+        ds_dir = self._find_real_dataset_dir()
+        if not ds_dir:
+            return False
+        scen_path = ds_dir / "warehouse-10-20-10-2-1-random-1.scen"
+        if not scen_path.exists():
+            return False
+
+        lines = []
+        with open(scen_path, "r", encoding="utf-8") as f:
+            for line in f:
+                parts = line.strip().split("\t")
+                if len(parts) >= 9:
+                    lines.append(parts)
+        if not lines:
+            return False
+
+        if not append:
+            self.tasks = {}
+            self._task_seq = 0
+
+        total = len(lines)
+        for i in range(count):
+            parts = lines[(offset + i) % total]
+            map_w = max(1, int(parts[2]))
+            map_h = max(1, int(parts[3]))
+            sx, sy = int(parts[4]), int(parts[5])
+            gx, gy = int(parts[6]), int(parts[7])
+            px = 1 + int(round((sx / map_w) * (self.width - 3)))
+            py = 1 + int(round((sy / map_h) * (self.height - 3)))
+            dx = 1 + int(round((gx / map_w) * (self.width - 3)))
+            dy = 1 + int(round((gy / map_h) * (self.height - 3)))
+            pickup = self._nearest_traversable((px, py))
+            delivery = self._nearest_traversable((dx, dy))
+            if delivery == pickup:
+                delivery = self._nearest_traversable((self.width - 2 - pickup[0], self.height - 2 - pickup[1]))
+            opt_len = float(parts[8])
+            prio = 3 if opt_len > 100 else (2 if opt_len > 50 else 1)
+            self._create_task_record(
+                pickup,
+                delivery,
+                priority=prio,
+                metadata={
+                    "data_source": "movingai_mapf",
+                    "order_number": f"MAPF-{offset + i + 1:04d}",
+                    "sku": f"SCEN-B{parts[0]}",
+                    "pcs": 1,
+                    "location_code": f"({sx},{sy})->({gx},{gy})",
+                    "alley_cell": "warehouse-10-20-10-2-1",
+                    "order_date": "MovingAI-MAPF",
+                    "source_coord": [sx, sy],
+                },
+            )
+        return True
+
+    def load_real_dataset(self, dataset_name: str = "real_wms_orders", count: int = 10, offset: int = 0) -> Dict[str, Any]:
+        """Reset active tasks and load tasks from a real dataset file."""
+        self.data_source = dataset_name
+        self.dataset_offset = max(0, int(offset))
+        for r in self.robots.values():
+            r.assigned_task_id = None
+            r.task_phase = None
+            r.destination = None
+            r.planned_route = []
+            if r.status != RobotStatus.CHARGING:
+                r.status = RobotStatus.IDLE
+
+        if dataset_name == "movingai_mapf":
+            loaded = self._load_movingai_tasks(count, self.dataset_offset, append=False)
+        else:
+            self.data_source = "real_wms_orders"
+            loaded = self._load_real_wms_tasks(count, self.dataset_offset, append=False)
+
+        if not loaded:
+            self._initialize_tasks(count)
+
+        return {
+            "loaded": loaded,
+            "dataset": self.data_source,
+            "count": len(self.tasks),
+            "offset": self.dataset_offset,
+        }
+
+    def get_dataset_info(self) -> Dict[str, Any]:
+        ds_dir = self._find_real_dataset_dir()
+        wms_rows = 0
+        unique_orders = set()
+        unique_skus = set()
+        sample_orders = []
+        if ds_dir and (ds_dir / "df_lines.csv").exists():
+            with open(ds_dir / "df_lines.csv", "r", encoding="utf-8") as f:
+                for idx, row in enumerate(csv.DictReader(f)):
+                    wms_rows += 1
+                    unique_orders.add(row.get("OrderNumber", ""))
+                    unique_skus.add(row.get("SKU", ""))
+                    if idx < 5:
+                        sample_orders.append({
+                            "date": row.get("DATE"),
+                            "order_number": row.get("OrderNumber"),
+                            "sku": row.get("SKU"),
+                            "pcs": row.get("PCS"),
+                            "location": row.get("Location"),
+                            "alley_cell": row.get("AlleyCell"),
+                            "coord": row.get("Coord"),
+                        })
+        scen_rows = 0
+        if ds_dir and (ds_dir / "warehouse-10-20-10-2-1-random-1.scen").exists():
+            with open(ds_dir / "warehouse-10-20-10-2-1-random-1.scen", "r", encoding="utf-8") as f:
+                scen_rows = sum(1 for line in f if len(line.strip().split("\t")) >= 9)
+
+        return {
+            "active_dataset": self.data_source,
+            "dataset_offset": self.dataset_offset,
+            "datasets": {
+                "real_wms_orders": {
+                    "name": "Real Warehouse Order-Picking Lines (df_lines.csv)",
+                    "total_lines": wms_rows,
+                    "unique_orders": len(unique_orders),
+                    "unique_skus": len(unique_skus),
+                    "sample_records": sample_orders,
+                },
+                "movingai_mapf": {
+                    "name": "MovingAI Lab MAPF Warehouse Benchmark (warehouse-10-20-10-2-1)",
+                    "total_scenarios": scen_rows,
+                    "map_dimensions": "161x63",
+                },
+            },
+        }
 
     def _create_task_record(
         self,
         pickup: Tuple[int, int],
         delivery: Tuple[int, int],
         priority: int = 2,
+        metadata: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         self._task_seq += 1
         task_id = f"T-{self._task_seq:03d}"
+        meta = metadata or {}
         task = {
             "task_id": task_id,
             "pickup_location": pickup,
@@ -620,6 +838,13 @@ class SimulationEngine:
             "created_tick": self.tick_count,
             "creation_time": time.time(),
             "completed_tick": None,
+            "data_source": meta.get("data_source", self.data_source),
+            "order_number": meta.get("order_number"),
+            "sku": meta.get("sku"),
+            "pcs": meta.get("pcs"),
+            "location_code": meta.get("location_code"),
+            "alley_cell": meta.get("alley_cell"),
+            "order_date": meta.get("order_date"),
         }
         self.tasks[task_id] = task
         return task
@@ -656,6 +881,13 @@ class SimulationEngine:
 
     def generate_random_tasks(self, count: Optional[int] = None) -> List[Dict[str, Any]]:
         n = self.default_task_count if count is None else max(1, min(50, int(count)))
+        before_ids = set(self.tasks.keys())
+        offset = self._task_seq + self.dataset_offset
+        if self.data_source == "movingai_mapf" and self._load_movingai_tasks(n, offset=offset, append=True):
+            return [t for tid, t in self.tasks.items() if tid not in before_ids]
+        if self._load_real_wms_tasks(n, offset=offset, append=True):
+            return [t for tid, t in self.tasks.items() if tid not in before_ids]
+
         created = []
         for _ in range(n):
             p = self._random_station_or_cell(self.pickup_stations)
@@ -1383,17 +1615,22 @@ class SimulationEngine:
                 self.metrics["tasks_completed"] += 1
 
     def _vacate_stations(self):
-        """Ensure IDLE robots do not park on active Pickup or Packing stations."""
+        """Ensure IDLE robots do not park on active Pickup/Packing bays or block bay rows."""
         occupied = {r.position for r in self.robots.values()}
         for robot in self.robots.values():
             if robot.status != RobotStatus.IDLE or robot.planned_route:
                 continue
             cell = self.warehouse.get(robot.position)
-            if cell and cell.cell_type in (CellType.PICKUP, CellType.PACKING):
-                cx, cy = robot.position
-                # Prefer moving to an open non-station traversable cell (e.g. corridor y=height-2 or y=1)
+            rx, ry = robot.position
+            on_station_row = (
+                (cell and cell.cell_type in (CellType.PICKUP, CellType.PACKING))
+                or ry in (2, self.height - 3)
+            )
+            if on_station_row:
                 candidates = []
-                for nx, ny in ((cx, cy + 1), (cx, cy - 1), (cx + 1, cy), (cx - 1, cy)):
+                # Step vertically off the station row (to y=1 or y=height-2) first
+                pref_dy = -1 if ry <= 2 else 1
+                for nx, ny in ((rx, ry + pref_dy), (rx, ry - pref_dy), (rx + 1, ry), (rx - 1, ry)):
                     pos = (nx, ny)
                     if pos in occupied:
                         continue
@@ -1528,8 +1765,9 @@ class SimulationEngine:
         latency_ms: float = 120.0,
         packet_loss_pct: float = 5.0,
         seed: int = 42,
+        dataset: str = "real_wms_orders",
     ) -> Dict[str, Any]:
-        """Run identical overlapping-path scenarios across all 3 strategies and compare."""
+        """Run identical real-dataset or overlapping-path scenarios across all 3 strategies."""
         results: Dict[str, Dict[str, Any]] = {}
         strategies = ["decentralized", "stop_and_wait", "centralized"]
 
@@ -1544,17 +1782,7 @@ class SimulationEngine:
                 seed=seed,
             )
             sim.set_strategy(strat)
-            # Create dense overlapping crossing tasks across central corridors
-            sim.tasks = {}
-            sim._task_seq = 0
-            rng = random.Random(seed)
-            pickups = [p for p in sim.pickup_stations if sim.warehouse[p].is_traversable()]
-            deliveries = [d for d in sim.delivery_stations if sim.warehouse[d].is_traversable()]
-            for i in range(task_count):
-                # Alternate left->right and right->left diagonal crossings to guarantee overlapping paths
-                p = pickups[i % len(pickups)] if pickups else (2, 2)
-                d = deliveries[(len(deliveries) - 1 - (i % len(deliveries)))] if deliveries else (27, 17)
-                sim._create_task_record(p, d, priority=rng.choice([1, 2, 3]))
+            sim.load_real_dataset(dataset_name=dataset, count=task_count, offset=0)
 
             sim.start()
             completion_tick: Optional[int] = None
@@ -1603,6 +1831,7 @@ class SimulationEngine:
 
         return {
             "seed": seed,
+            "dataset": dataset,
             "robot_count": robot_count,
             "task_count": task_count,
             "network_conditions": {"latency_ms": latency_ms, "packet_loss_pct": packet_loss_pct},
@@ -1629,6 +1858,13 @@ class SimulationEngine:
             "assigned_robot": task.get("assigned_robot"),
             "created_tick": task.get("created_tick", 0),
             "creation_time": task.get("creation_time"),
+            "data_source": task.get("data_source", self.data_source),
+            "order_number": task.get("order_number"),
+            "sku": task.get("sku"),
+            "pcs": task.get("pcs"),
+            "location_code": task.get("location_code"),
+            "alley_cell": task.get("alley_cell"),
+            "order_date": task.get("order_date"),
         }
 
     def list_tasks(self) -> List[Dict[str, Any]]:

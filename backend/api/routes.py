@@ -36,6 +36,7 @@ class BenchmarkRequest(BaseModel):
     latency_ms: float = 120.0
     packet_loss_pct: float = 5.0
     seed: int = 42
+    dataset: str = "real_wms_orders"
 
 
 class SettingsUpdateRequest(BaseModel):
@@ -245,7 +246,29 @@ async def compare_strategies(payload: Optional[BenchmarkRequest] = Body(default=
         latency_ms=req.latency_ms,
         packet_loss_pct=req.packet_loss_pct,
         seed=req.seed,
+        dataset=req.dataset,
     )
+
+
+# ── Real Dataset Management ───────────────────────────────────────────────
+
+
+@router.get("/dataset/info")
+async def get_dataset_info():
+    return get_engine().get_dataset_info()
+
+
+@router.post("/dataset/load")
+async def load_real_dataset(
+    dataset: str = "real_wms_orders",
+    count: int = 10,
+    offset: int = 0,
+):
+    if count < 1 or count > 50:
+        raise HTTPException(status_code=400, detail="Task count must be between 1 and 50")
+    engine = get_engine()
+    res = engine.load_real_dataset(dataset_name=dataset, count=count, offset=offset)
+    return {"status": "dataset_loaded", **res, "tasks": engine.list_tasks()}
 
 
 # ── Analytics ─────────────────────────────────────────────────────────────

@@ -1,0 +1,200 @@
+{
+  "5R_10T": {
+    "seed": 42,
+    "dataset": "real_wms_orders",
+    "robot_count": 5,
+    "task_count": 10,
+    "network_conditions": {
+      "latency_ms": 120.0,
+      "packet_loss_pct": 5.0
+    },
+    "results": {
+      "decentralized": {
+        "strategy": "decentralized",
+        "robot_count": 5,
+        "task_count": 10,
+        "tasks_completed": 10,
+        "completion_ticks": 79,
+        "simulation_time_sec": 7.9,
+        "deadlocks_detected": 0,
+        "deadlocks_recovered": 0,
+        "collisions_avoided": 9,
+        "collisions_occurred": 0,
+        "total_distance": 364.0,
+        "messages_sent": 390,
+        "avg_waiting_ticks": 0.0,
+        "throughput_per_min": 75.95
+      },
+      "stop_and_wait": {
+        "strategy": "stop_and_wait",
+        "robot_count": 5,
+        "task_count": 10,
+        "tasks_completed": 10,
+        "completion_ticks": 126,
+        "simulation_time_sec": 12.6,
+        "deadlocks_detected": 6,
+        "deadlocks_recovered": 6,
+        "collisions_avoided": 3,
+        "collisions_occurred": 0,
+        "total_distance": 337.0,
+        "messages_sent": 518,
+        "avg_waiting_ticks": 47.4,
+        "throughput_per_min": 47.62
+      },
+      "centralized": {
+        "strategy": "centralized",
+        "robot_count": 5,
+        "task_count": 10,
+        "tasks_completed": 10,
+        "completion_ticks": 111,
+        "simulation_time_sec": 11.1,
+        "deadlocks_detected": 11,
+        "deadlocks_recovered": 11,
+        "collisions_avoided": 48,
+        "collisions_occurred": 0,
+        "total_distance": 340.0,
+        "messages_sent": 585,
+        "avg_waiting_ticks": 46.0,
+        "throughput_per_min": 54.05
+      }
+    },
+    "summary": {
+      "decentralized_vs_stop_and_wait_pct": 37.3,
+      "decentralized_vs_centralized_pct": 28.8,
+      "zero_collisions_verified": true,
+      "meets_20pct_target": true
+    }
+  },
+  "5R_12T": {
+    "seed": 42,
+    "dataset": "real_wms_orders",
+    "robot_count": 5,
+    "task_count": 12,
+    "network_conditions": {
+      "latency_ms": 120.0,
+      "packet_loss_pct": 5.0
+    },
+    "results": {
+      "decentralized": {
+        "strategy": "decentralized",
+        "robot_count": 5,
+        "task_count": 12,
+        "tasks_completed": 12,
+        "completion_ticks": 87,
+        "simulation_time_sec": 8.7,
+        "deadlocks_detected": 0,
+        "deadlocks_recovered": 0,
+        "collisions_avoided": 15,
+        "collisions_occurred": 0,
+        "total_distance": 404.0,
+        "messages_sent": 447,
+        "avg_waiting_ticks": 0.0,
+        "throughput_per_min": 82.76
+      },
+      "stop_and_wait": {
+        "strategy": "stop_and_wait",
+        "robot_count": 5,
+        "task_count": 12,
+        "tasks_completed": 12,
+        "completion_ticks": 110,
+        "simulation_time_sec": 11.0,
+        "deadlocks_detected": 8,
+        "deadlocks_recovered": 8,
+        "collisions_avoided": 3,
+        "collisions_occurred": 0,
+        "total_distance": 368.0,
+        "messages_sent": 522,
+        "avg_waiting_ticks": 52.2,
+        "throughput_per_min": 65.45
+      },
+      "centralized": {
+        "strategy": "centralized",
+        "robot_count": 5,
+        "task_count": 12,
+        "tasks_completed": 12,
+        "completion_ticks": 116,
+        "simulation_time_sec": 11.6,
+        "deadlocks_detected": 17,
+        "deadlocks_recovered": 17,
+        "collisions_avoided": 53,
+        "collisions_occurred": 0,
+        "total_distance": 371.0,
+        "messages_sent": 647,
+        "avg_waiting_ticks": 48.2,
+        "throughput_per_min": 62.07
+      }
+    },
+    "summary": {
+      "decentralized_vs_stop_and_wait_pct": 20.9,
+      "decentralized_vs_centralized_pct": 25.0,
+      "zero_collisions_verified": true,
+      "meets_20pct_target": true
+    }
+  },
+  "10R_20T": {
+    "seed": 42,
+    "dataset": "real_wms_orders",
+    "robot_count": 10,
+    "task_count": 20,
+    "network_conditions": {
+      "latency_ms": 120.0,
+      "packet_loss_pct": 5.0
+    },
+    "results": {
+      "decentralized": {
+        "strategy": "decentralized",
+        "robot_count": 10,
+        "task_count": 20,
+        "tasks_completed": 20,
+        "completion_ticks": 88,
+        "simulation_time_sec": 8.8,
+        "deadlocks_detected": 0,
+        "deadlocks_recovered": 0,
+        "collisions_avoided": 52,
+        "collisions_occurred": 0,
+        "total_distance": 707.0,
+        "messages_sent": 900,
+        "avg_waiting_ticks": 0.7,
+        "throughput_per_min": 136.36
+      },
+      "stop_and_wait": {
+        "strategy": "stop_and_wait",
+        "robot_count": 10,
+        "task_count": 20,
+        "tasks_completed": 20,
+        "completion_ticks": 241,
+        "simulation_time_sec": 24.1,
+        "deadlocks_detected": 65,
+        "deadlocks_recovered": 65,
+        "collisions_avoided": 31,
+        "collisions_occurred": 0,
+        "total_distance": 743.0,
+        "messages_sent": 1912,
+        "avg_waiting_ticks": 161.5,
+        "throughput_per_min": 49.79
+      },
+      "centralized": {
+        "strategy": "centralized",
+        "robot_count": 10,
+        "task_count": 20,
+        "tasks_completed": 20,
+        "completion_ticks": 138,
+        "simulation_time_sec": 13.8,
+        "deadlocks_detected": 34,
+        "deadlocks_recovered": 34,
+        "collisions_avoided": 151,
+        "collisions_occurred": 0,
+        "total_distance": 720.0,
+        "messages_sent": 1458,
+        "avg_waiting_ticks": 48.5,
+        "throughput_per_min": 86.96
+      }
+    },
+    "summary": {
+      "decentralized_vs_stop_and_wait_pct": 63.5,
+      "decentralized_vs_centralized_pct": 36.2,
+      "zero_collisions_verified": true,
+      "meets_20pct_target": true
+    }
+  }
+}

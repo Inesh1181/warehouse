@@ -528,6 +528,23 @@ const WarehouseSimulation = () => {
             </Button>
 
             <Button
+              onClick={async () => {
+                try {
+                  await axios.post("/api/dataset/load", null, {
+                    params: { dataset: "real_wms_orders", count: taskCount, offset: Math.floor(Math.random() * 4900) },
+                  })
+                  await axios.post("/api/tasks/assign-auto")
+                  await fetchState()
+                  message.success(`Loaded ${taskCount} real WMS orders from df_lines.csv`)
+                } catch (error) {
+                  message.error("Unable to load real dataset batch")
+                }
+              }}
+            >
+              Load Real Orders
+            </Button>
+
+            <Button
               type={blockAisleMode ? "primary" : "default"}
               danger={blockAisleMode}
               icon={<StopOutlined />}
@@ -602,6 +619,7 @@ const WarehouseSimulation = () => {
         <div className="flex items-center gap-2">
           <span className="text-sm font-medium">Network Conditions</span>
           <Tag color="blue">P2P Mesh</Tag>
+          <Tag color="green">Real WMS Dataset (df_lines.csv)</Tag>
         </div>
 
         <Select

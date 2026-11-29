@@ -78,6 +78,7 @@ const TaskManagement = () => {
   const [selectedTask, setSelectedTask] = useState(null);
   const [statusFilter, setStatusFilter] = useState("all");
   const [priorityFilter, setPriorityFilter] = useState("all");
+  const [datasetOffset, setDatasetOffset] = useState(0);
   const [form] = Form.useForm();
 
   const fetchTasks = useCallback(async () => {
@@ -195,6 +196,27 @@ const TaskManagement = () => {
     }
   };
 
+  const loadRealDatasetBatch = async (datasetName = "real_wms_orders") => {
+    setActionLoading(true);
+    try {
+      const nextOffset = (datasetOffset + 10) % 4950;
+      const response = await axios.post(`${API}/dataset/load`, null, {
+        params: { dataset: datasetName, count: 10, offset: nextOffset },
+      });
+      setDatasetOffset(nextOffset);
+      await fetchTasks();
+      message.success(
+        `Loaded ${response.data.count || 10} real orders (${datasetName})`
+      );
+    } catch (error) {
+      message.error(
+        error.response?.data?.detail || "Failed to load real dataset"
+      );
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
   const cancelTask = async (taskId) => {
     if (!taskId) {
       message.error("Task ID is missing");
@@ -226,8 +248,15 @@ const TaskManagement = () => {
       title: "Task ID",
       dataIndex: "task_id",
       key: "task_id",
-      render: (value) => (
-        <Text strong>{value || "--"}</Text>
+      render: (value, record) => (
+        <div>
+          <Text strong>{value || "--"}</Text>
+          {record.order_number && (
+            <div className="text-xs text-muted">
+              Ord #{record.order_number} · SKU {record.sku}
+            </div>
+          )}
+        </div>
       ),
     },
     {
@@ -331,9 +360,12 @@ const TaskManagement = () => {
             <Title level={2} style={{ margin: 0 }}>
               Task Management
             </Title>
-            <Text type="secondary">
-              Create, assign, monitor and manage warehouse tasks
-            </Text>
+            <Space wrap className="mt-1">
+              <Text type="secondary">
+                Create, assign, monitor and manage warehouse tasks
+              </Text>
+              <Tag color="green">Real WMS Dataset: df_lines.csv (5,000 lines)</Tag>
+            </Space>
           </div>
 
           <Button
@@ -380,6 +412,20 @@ const TaskManagement = () => {
           </Title>
 
           <Space wrap>
+            <Button
+              onClick={() => loadRealDatasetBatch("real_wms_orders")}
+              loading={actionLoading}
+            >
+              Load Real WMS Orders
+            </Button>
+
+            <Button
+              onClick={() => loadRealDatasetBatch("movingai_mapf")}
+              loading={actionLoading}
+            >
+              Load MovingAI MAPF
+            </Button>
+
             <Button
               icon={<PlusOutlined />}
               onClick={generateRandomTask}
@@ -575,6 +621,20 @@ const TaskManagement = () => {
               <strong>Assigned Robot:</strong>{" "}
               {selectedTask.assigned_robot || "Unassigned"}
             </Text>
+
+            {selectedTask.order_number && (
+              <>
+                <Text>
+                  <strong>Order Number:</strong> {selectedTask.order_number}
+                </Text>
+                <Text>
+                  <strong>SKU / PCS:</strong> {selectedTask.sku} ({selectedTask.pcs ?? 1} pcs)
+                </Text>
+                <Text>
+                  <strong>Warehouse Location:</strong> {selectedTask.location_code || "--"} ({selectedTask.alley_cell || "--"})
+                </Text>
+              </>
+            )}
           </Space>
         )}
       </Modal>

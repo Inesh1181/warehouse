@@ -1,0 +1,10 @@
+workload,strategy,robot_count,task_count,tasks_completed,completion_ticks,simulation_time_sec,throughput_per_min,collisions_occurred,collisions_avoided,deadlocks_detected,deadlocks_recovered,total_distance,messages_sent,avg_waiting_ticks,speedup_vs_stop_and_wait_pct
+5R_10T,decentralized,5,10,10,79,7.9,75.95,0,9,0,0,364.0,390,0.0,37.3
+5R_10T,stop_and_wait,5,10,10,126,12.6,47.62,0,3,6,6,337.0,518,47.4,
+5R_10T,centralized,5,10,10,111,11.1,54.05,0,48,11,11,340.0,585,46.0,
+5R_12T,decentralized,5,12,12,87,8.7,82.76,0,15,0,0,404.0,447,0.0,20.9
+5R_12T,stop_and_wait,5,12,12,110,11.0,65.45,0,3,8,8,368.0,522,52.2,
+5R_12T,centralized,5,12,12,116,11.6,62.07,0,53,17,17,371.0,647,48.2,
+10R_20T,decentralized,10,20,20,88,8.8,136.36,0,52,0,0,707.0,900,0.7,63.5
+10R_20T,stop_and_wait,10,20,20,241,24.1,49.79,0,31,65,65,743.0,1912,161.5,
+10R_20T,centralized,10,20,20,138,13.8,86.96,0,151,34,34,720.0,1458,48.5,
